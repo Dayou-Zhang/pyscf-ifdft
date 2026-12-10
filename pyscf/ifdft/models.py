@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -25,9 +25,10 @@ class IFModelSpec:
     xctype: str = "MGGA"
     feature_keys: tuple[str, ...] | None = None
     spin_policy: str = "both"
-    supports_scf: bool = False
+    supports_scf: bool = True
     supports_gradients: bool = False
-    supports_response: bool = False
+    supports_response: bool = True
+    feature_version: str | None = None
 
 
 @dataclass
@@ -37,6 +38,17 @@ class IFModel:
     feature_map: np.ndarray
     inverse_map: np.ndarray | None = None
 
+    def _for_calculation(self):
+        """Give each calculation its own native model scratch and feature evaluator."""
+        from .mixers.native import NativeModel
+        if not isinstance(self.mixer, NativeModel):
+            return self
+        backend = self.backend.new_evaluator()
+        mixer = self.mixer._for_evaluator(backend)
+        spec = replace(self.spec, mixer=mixer, hf_coeff=mixer.hf_coeff)
+        return IFModel(spec, backend, self.feature_map.copy(),
+                       None if self.inverse_map is None else self.inverse_map.copy())
+
     @property
     def name(self) -> str:
         return self.spec.name
@@ -44,6 +56,10 @@ class IFModel:
     @property
     def feature_set(self) -> str:
         return self.spec.feature_set
+
+    @property
+    def feature_version(self) -> str | None:
+        return self.spec.feature_version
 
     @property
     def mixer(self) -> IFMixer:

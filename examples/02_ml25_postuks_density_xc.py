@@ -1,3 +1,5 @@
+"""Generate an unrestricted MN15 density and evaluate ML25 in one calculation."""
+
 from pyscf import dft, gto, ifdft
 
 

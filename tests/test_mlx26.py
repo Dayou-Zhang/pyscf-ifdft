@@ -1,4 +1,3 @@
-import hashlib
 from importlib import resources
 import shutil
 
@@ -78,7 +77,8 @@ def test_mlx26_registration_and_parameter_archive(params, tmp_path):
     np.testing.assert_allclose(
         [model.hf_coeff, model.mixer.hf_coeff], 1.0, rtol=2e-14, atol=2e-14
     )
-    assert not any((model.supports_scf, model.supports_gradients, model.supports_response))
+    assert model.supports_scf and model.supports_response
+    assert not model.supports_gradients
     assert set(params) == set(PARAM_SHAPES)
     for key, shape in PARAM_SHAPES.items():
         assert params[key].shape == shape
@@ -88,9 +88,6 @@ def test_mlx26_registration_and_parameter_archive(params, tmp_path):
 
     resource = resources.files("pyscf.ifdft").joinpath("data/mlx26_param.npz")
     assert resource.is_file()
-    assert hashlib.sha256(resource.read_bytes()).hexdigest() == (
-        "02105ab57f14ceb6537a3452822e48f25f3ebd543c9cfc590102c4993241963a"
-    )
     custom_path = tmp_path / "custom.npz"
     with resources.as_file(resource) as path:
         shutil.copyfile(path, custom_path)

@@ -1,3 +1,8 @@
+"""Save ML25 integral features to HDF5 and read their values and labels.
+
+Choose an output path that does not already exist before running this example.
+"""
+
 from pathlib import Path
 
 import h5py
@@ -5,7 +10,7 @@ from pyscf import dft, gto, ifdft
 
 
 mol = gto.M(atom="Li 0 0 0", basis="sto-3g", spin=1, verbose=4)
-density_mf = dft.UKS(mol, xc="PBE")
+density_mf = dft.UKS(mol, xc="MN15")
 density_mf.grids.atom_grid = (99, 590)
 density_mf.run()
 

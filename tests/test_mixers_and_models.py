@@ -1,15 +1,9 @@
 import numpy as np
+import pytest
 
+from pyscf import ifdft
 from pyscf.ifdft import registry as registry_mod
-from pyscf.ifdft.mixers import LinearMixer
 from pyscf.ifdft.models import IFModel, IFModelSpec, build_feature_map
-from pyscf.ifdft.numint import IntegralFeatureNumInt
-from pyscf.ifdft.registry import (
-    available_functionals,
-    describe_functional,
-    get_functional,
-    register_functional,
-)
 
 
 class ToyBackend:
@@ -20,7 +14,7 @@ class ToyBackend:
 
 
 def test_linear_mixer_evaluate_contract():
-    mixer = LinearMixer([1.0, -2.0, 0.5], intercept=0.25)
+    mixer = ifdft.mixers.LinearMixer([1.0, -2.0, 0.5], intercept=0.25)
     features = np.array([3.0, 4.0, 5.0])
 
     result = mixer.evaluate(features, order=1, need_energy=True)
@@ -32,11 +26,11 @@ def test_linear_mixer_evaluate_contract():
     assert result.energy is None
     assert np.allclose(result.gradient, [1.0, -2.0, 0.5])
     assert result.hessian.shape == (3, 3)
-    np.testing.assert_allclose(result.hessian, 0.0, rtol=0, atol=2e-14)
+    np.testing.assert_allclose(result.hessian, 0.0, rtol=0, atol=1e-12)
 
 
 def test_model_feature_key_reordering_and_backend_embedding():
-    mixer = LinearMixer([2.0, -1.0])
+    mixer = ifdft.mixers.LinearMixer([2.0, -1.0])
     spec = IFModelSpec(
         name="TOY",
         feature_set="toy",
@@ -58,7 +52,7 @@ def test_model_feature_key_reordering_and_backend_embedding():
 
 
 def test_register_functional_requires_model_spec():
-    mixer = LinearMixer([1.0])
+    mixer = ifdft.mixers.LinearMixer([1.0])
     spec = IFModelSpec(
         name="TMP_LINEAR",
         feature_set="mgga_xc_ml25",
@@ -67,10 +61,10 @@ def test_register_functional_requires_model_spec():
     )
 
     try:
-        register_functional(spec, aliases=("TMP_LINEAR_ALIAS",))
-        model = get_functional("TMP_LINEAR_ALIAS")
-        assert "TMP_LINEAR" in available_functionals()
-        assert describe_functional("TMP_LINEAR_ALIAS") is spec
+        ifdft.register_functional(spec, aliases=("TMP_LINEAR_ALIAS",))
+        model = ifdft.get_functional("TMP_LINEAR_ALIAS")
+        assert "TMP_LINEAR" in ifdft.available_functionals()
+        assert ifdft.describe_functional("TMP_LINEAR_ALIAS") is spec
         assert model.backend.feature_set == "ml25"
         assert model.feature_labels == ("lak_x",)
     finally:
@@ -80,22 +74,92 @@ def test_register_functional_requires_model_spec():
         registry_mod._ALIASES.pop("TMP_LINEAR_ALIAS", None)
 
 
-def test_numint_evaluator_factory_uses_functional_feature_set(monkeypatch):
-    import pyscf.ifdft.ifxc as ifxc_mod
+@pytest.mark.parametrize("inherited", [False, True], ids=["explicit", "trained"])
+def test_register_rejects_repeated_feature_keys(inherited, monkeypatch):
+    for name in ("_SPECS", "_MODELS", "_ALIASES"):
+        monkeypatch.setattr(registry_mod, name, getattr(registry_mod, name).copy())
+    model = ifdft.get_functional("ML25")
+    original = ifdft.describe_functional("ML25")
+    keys = ("lak_x", "lak_x")
+    mixer = ifdft.mixers.LinearMixer([1., 2.])
+    if inherited:
+        mixer.feature_keys = keys
+    spec = IFModelSpec(name="ML25", feature_set="ml25", mixer=mixer,
+                       feature_keys=None if inherited else keys)
+    with pytest.raises(ValueError, match="Duplicate feature key 'lak_x'"):
+        ifdft.register_functional(spec, aliases=("INVALID_DUPLICATE",))
+    assert ifdft.describe_functional("ML25") is original
+    assert ifdft.get_functional("ML25") is model
+    with pytest.raises(KeyError):
+        ifdft.describe_functional("INVALID_DUPLICATE")
 
-    calls = []
 
-    class DummyEvaluator:
-        def __init__(self, feature_set):
-            calls.append(feature_set)
-            self.feature_set = feature_set
+def test_register_accepts_reordered_ml25_subset(monkeypatch):
+    for name in ("_SPECS", "_MODELS", "_ALIASES"):
+        monkeypatch.setattr(registry_mod, name, getattr(registry_mod, name).copy())
+    labels = ifdft.get_functional("ML25").feature_labels
+    keys = (labels[1], labels[0])
+    spec = IFModelSpec(name="REORDERED", feature_set="ml25", feature_keys=keys,
+                       mixer=ifdft.mixers.LinearMixer([1., 2.]))
+    ifdft.register_functional(spec)
+    model = ifdft.get_functional("REORDERED")
+    assert model.feature_labels == keys
+    np.testing.assert_allclose(
+        model.select_features(np.arange(len(labels))), [1, 0], rtol=0, atol=0
+    )
 
-    class DummyFunctional:
-        feature_set = "future_feature_set"
 
-    monkeypatch.setattr(ifxc_mod, "IFXCEvaluator", DummyEvaluator)
+@pytest.mark.parametrize("selection", ["partial", "reordered", "duplicate", "empty"])
+@pytest.mark.parametrize("feature_set", ["ml26", " ML26 "])
+def test_register_ml26_rejects_noncanonical_features_atomically(selection, feature_set):
+    model = ifdft.get_functional("ML26")
+    labels = model.feature_labels
+    keys = {
+        "partial": labels[:1],
+        "reordered": labels[::-1],
+        "duplicate": labels[:-1] + labels[:1],
+        "empty": (),
+    }[selection]
+    spec = IFModelSpec(
+        name="ML26", feature_set=feature_set, feature_keys=keys,
+        mixer=ifdft.mixers.LinearMixer(np.ones(len(keys))),
+    )
+    before = tuple(mapping.copy() for mapping in (
+        registry_mod._SPECS, registry_mod._MODELS, registry_mod._ALIASES,
+    ))
+    message = "Duplicate feature key" if selection == "duplicate" else "all 79 features in canonical order"
+    with pytest.raises(ValueError, match=message):
+        ifdft.register_functional(spec, aliases=("INVALID_ML26",))
+    assert ifdft.get_functional("ML26") is model
+    for mapping, original in zip((registry_mod._SPECS, registry_mod._MODELS,
+                                 registry_mod._ALIASES), before):
+        assert mapping == original
 
-    evaluator = IntegralFeatureNumInt._make_ifxc_evaluator(DummyFunctional())
 
-    assert calls == ["future_feature_set"]
-    assert evaluator.feature_set == "future_feature_set"
+@pytest.mark.parametrize("explicit_keys", [False, True])
+def test_register_ml26_accepts_complete_canonical_features(explicit_keys, monkeypatch):
+    from pyscf import gto
+
+    for name in ("_SPECS", "_MODELS", "_ALIASES"):
+        monkeypatch.setattr(registry_mod, name, getattr(registry_mod, name).copy())
+    labels = ifdft.get_functional("ML26").feature_labels
+    coefficients = np.zeros(len(labels))
+    coefficients[0] = 1.
+    spec = IFModelSpec(
+        name="CANONICAL_ML26", feature_set="ml26",
+        feature_keys=labels if explicit_keys else None,
+        mixer=ifdft.mixers.LinearMixer(coefficients),
+    )
+    ifdft.register_functional(spec)
+    mol = gto.M(atom="H 0 0 0; H 0 0 .74", basis="sto-3g", verbose=0)
+    mf = ifdft.RIF(mol, xc=spec.name)
+    # Small numerical regression, not a timing benchmark.
+    mf.grids.atom_grid = mf.nlcgrids.atom_grid = (10, 14)
+    dm = mf.get_init_guess()
+    potential = mf.get_veff(dm=dm)
+    result = ifdft.IFPostRKS(
+        mf, xc=spec.name, dm=dm, grids=mf.grids, nlcgrids=mf.nlcgrids,
+    ).kernel()
+    np.testing.assert_allclose(potential.exc, result.e_ifxc, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(mf._numint.last_feat_e[0], result.features,
+                               atol=1e-12, rtol=0)

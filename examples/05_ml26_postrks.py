@@ -1,8 +1,10 @@
+"""Evaluate ML26 on a converged restricted MN15 density."""
+
 from pyscf import dft, gto, ifdft
 
 
 mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=4)
-density_mf = dft.RKS(mol, xc="PBE")
+density_mf = dft.RKS(mol, xc="MN15")
 density_mf.grids.atom_grid = (99, 590)
 density_mf.run()
 

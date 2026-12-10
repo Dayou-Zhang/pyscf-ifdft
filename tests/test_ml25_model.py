@@ -1,16 +1,12 @@
-from importlib import resources
-
 import numpy as np
 
+from pyscf import ifdft
 from pyscf.ifdft.models import IFContext
-from pyscf.ifdft.registry import get_functional
 
 
-def test_ml25_archive_and_derivative():
-    data = resources.files("pyscf.ifdft").joinpath("data/ml25_param.npz")
-    assert data.is_file()
+def test_ml25_native_model_and_derivative():
 
-    func = get_functional("ML25")
+    func = ifdft.get_functional("ML25")
     assert func.spec.feature_set == "ml25"
     assert func.mixer.nfeatures == 66
     assert len(func.feature_labels) == 66
@@ -56,9 +52,7 @@ def test_ml25_evaluate_order_two_without_energy():
     feat = rng.normal(size=66)
     ctx = IFContext(mol=object(), spin_polarized=False, nelec=2)
 
-    result = get_functional("ML25").evaluate(
-        feat, order=2, need_energy=False, context=ctx
-    )
+    result = ifdft.get_functional("ML25").evaluate(feat, order=2, need_energy=False, context=ctx)
 
     assert result.energy is None
     assert result.gradient.shape == (66,)

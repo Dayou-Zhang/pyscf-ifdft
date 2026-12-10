@@ -1,3 +1,5 @@
+"""Evaluate ML25 on a converged unrestricted MN15 density."""
+
 from pyscf import dft, gto, ifdft
 
 

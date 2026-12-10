@@ -1,3 +1,10 @@
+"""Evaluate ML25 using molecular orbitals saved in PySCF checkpoint files.
+
+Run with one or more checkpoint paths::
+
+    python examples/03_ml25_postuks_from_chkfile_mo.py calculation.chk
+"""
+
 import sys
 
 from pyscf import ifdft, lib

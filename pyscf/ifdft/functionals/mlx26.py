@@ -1,7 +1,8 @@
-"""Trained MLX26 input order, selected by key from the ML26 descriptors.
+"""MLX26 features in the trained network's 78-input order.
 
-The shared evaluator retains its Rung3.5 and VV10 definitions. Its independent
-HFX feature is excluded here and added by the post-SCF driver's hybrid path.
+Features are selected by key from the ML26 descriptors, using the same
+Rung-3.5 and VV10 definitions. Full Hartree–Fock exchange is added separately
+to the energy, Fock matrix, and response.
 """
 
 

@@ -1,0 +1,17 @@
+libifxc
+
+Authors:
+Dayou Zhang
+Yinan Shu
+Donald G. Truhlar
+
+libifxc is distributed under the Mozilla Public License 2.0. See LICENSE.
+
+Portions are derived from Libxc and retain their upstream copyright
+statements. Their existing MPL-2.0 notices remain in the corresponding source
+files.
+
+The ML25/ML26 model formulas and parameter data were migrated from the
+Apache-2.0-licensed pyscf-ifdft project by Dayou Zhang, Yinan Shu, and
+Donald G. Truhlar. See LICENSES/Apache-2.0.txt. Original parameter archive
+checksums are recorded in tests/data/models/checksums.json.

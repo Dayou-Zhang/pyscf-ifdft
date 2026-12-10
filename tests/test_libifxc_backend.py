@@ -1,614 +1,369 @@
-import os
-from pathlib import Path
-
+"""API-7 layouts, contractions, batching, and validation (unit-test grids)."""
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as ct
+from itertools import combinations_with_replacement
 import numpy as np
 import pytest
-
 from pyscf import lib
-
+from pyscf.ifdft import IFXCFeatureSet
 from pyscf.ifdft import _libifxc
-from pyscf.ifdft.backends import libifxc
-from pyscf.ifdft.exceptions import IFDFTError
+from pyscf.ifdft._libifxc import MGGAResult
+from pyscf.ifdft.ifxc import IFXCEvaluator
 
 
-def test_libifxc_bridge_loads_with_pyscf_loader():
-    assert lib.load_library("libifdft_ifxc") is not None
+def inputs(spin, n=1051):
+    rng = np.random.default_rng(610+spin)
+    rho = rng.uniform(.3, .8, (spin+1, n))
+    sigma = rng.uniform(.005, .02, (3 if spin else 1, n))
+    tau = rng.uniform(.1, .2, (spin+1, n))
+    return rho, sigma, tau
 
 
-def test_libifxc_metadata():
-    assert _libifxc._version() == (0, 4, 0)
-    assert libifxc.available_feature_sets() == ("ml25", "ml26")
-
-    info = libifxc.describe_feature_set("ml25")
-    assert info.key == "ml25"
-    assert info.name == "ML25 integral features"
-    assert info.nfeatures == 66
-    assert info.max_deriv_order >= 2
-    assert info.xctype == "MGGA"
-    assert info.labels[0] == "lak_x"
-    assert info.labels[8:48] == tuple(
-        f"mn15_cc{i}{j}{k}"
-        for i, count in enumerate((6, 5, 4, 3))
-        for j, width in enumerate(range(count, 2, -1))
-        for k in range(width)
-    )
-    assert info.labels[48:57] == tuple(f"mn15_a{i}" for i in range(9))
-    assert info.labels[57:66] == tuple(f"mn15_b{i}" for i in range(9))
-    assert libifxc.describe_feature_set("mgga_xc_ml25").key == "ml25"
-
-    ml26 = libifxc.describe_feature_set("ml26")
-    assert ml26.name == "ML26 semilocal integral features"
-    assert ml26.nfeatures == 69
-    assert ml26.max_deriv_order == 2
-    assert ml26.xctype == "MGGA"
-    assert ml26.labels[:66] == info.labels
-    assert ml26.labels[66:] == (
-        "cs1_same_spin_1",
-        "cs1_same_spin_2",
-        "cs1_opposite_spin",
-    )
-    assert libifxc.describe_feature_set("MGGA_XC_ML26").key == "ml26"
+@pytest.mark.parametrize("key,feature,rho,sigma,tau,expected", [
+    ("ml26", "lak_x",
+     [0.06993566410906872, 7.208485414129057e-5],
+     [0.024053493789036724, -3.6440759514553e-5, 7.786312071027057e-8],
+     [0.04325934982153253, 0.00013501990403846532],
+     [-0.056513258912323984, 3.59837730723447, 4.80002662484224e-12]),
+    ("ml25", "mn15_cc011",
+     [0.07186258091829083, 1.925808606666333e-6],
+     [0.033145100064867775, 1.8014567759388603e-7, 2.2300767883210897e-12],
+     [0.05765444909866371, 1.447493783002052e-7],
+     [0.012177845693764164, 557.383914008092, 0.0026663546382044204]),
+])
+def test_single_beta_orbital_exchange_partials(key, feature, rho, sigma, tau, expected):
+    # LiH+ grid points contributing to the hydrogen 1s Fock discrepancy.
+    # Reference partials were differentiated at 80 and 120 decimal digits
+    # using spin-scaled LAK exchange and the MN15 LDA-exchange * u * w term.
+    with IFXCFeatureSet(key) as backend:
+        index = backend.feature_labels().index(feature)
+        result = backend.vxc(np.array(rho)[:, None], np.array(sigma)[:, None],
+                             np.array(tau)[:, None], spin=1)
+        actual = (result.vrho[1, 0, index], result.vsigma[2, 0, index],
+                  result.vtau[1, 0, index])
+    np.testing.assert_allclose(actual, expected, rtol=5e-11, atol=0, equal_nan=False)
 
 
-def test_libifxc_ml26_block_through_second_order():
-    rho = np.full((1, 3), 0.7)
-    sigma = np.full((1, 3), 0.2)
-    tau = np.full((1, 3), 0.4)
-    weights = np.array([0.1, 0.2, 0.3])
-
-    with libifxc.IFXCFeatureSet("ml26") as backend:
-        block = backend.eval_block(
-            rho,
-            sigma,
-            tau,
-            weights,
-            spin=0,
-            want_integral_features=True,
-            want_local_values=True,
-            want_first_derivatives=True,
-            want_second_derivatives=True,
-        )
-
-    assert block.features.shape == (69,)
-    assert block.local_values.shape == (3, 69)
-    np.testing.assert_allclose(
-        block.features,
-        np.dot(weights, block.local_values),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    assert np.all(np.isfinite(block.features))
-    assert np.all(np.isfinite(block.d_rho))
-    assert np.all(np.isfinite(block.dd_rho_rho))
+def test_metadata_and_handle_lifetime():
+    assert (3, 0, 0) <= _libifxc._version() < (4, 0, 0)
+    assert _libifxc._lib.IFDFT_ifxc_api_version() == 7
+    assert _libifxc._feature_set_keys() == ("ml25", "ml26")
+    with IFXCFeatureSet("ml26") as b:
+        assert b.nfeatures == 69 and b.info.max_deriv_order == 2
+        assert b.feature_labels()[-3:] == ("cs1_same_spin_1", "cs1_same_spin_2", "cs1_opposite_spin")
+    with pytest.raises(RuntimeError, match="closed"):
+        b.exc(*inputs(0, 1), spin=0)
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-def test_ml26_prefix_derivatives_equal_ml25_through_second_order(spin):
-    rng = np.random.default_rng(2600 + spin)
-    npoints = 3
-    if spin == 0:
-        rho = rng.uniform(0.3, 1.0, size=(1, npoints))
-        sigma = rng.uniform(0.02, 0.2, size=(1, npoints))
-        tau = rng.uniform(0.1, 0.8, size=(1, npoints))
-    else:
-        rho = rng.uniform(0.3, 1.0, size=(2, npoints))
-        sigma = rng.uniform(0.02, 0.2, size=(3, npoints))
-        sigma[1] = np.minimum(
-            sigma[1], 0.5 * (sigma[0] + sigma[2])
-        )
-        tau = rng.uniform(0.1, 0.8, size=(2, npoints))
-    weights = rng.uniform(0.1, 0.5, size=npoints)
-
-    flags = dict(
-        spin=spin,
-        want_local_values=True,
-        want_first_derivatives=True,
-        want_second_derivatives=True,
-    )
-    with libifxc.IFXCFeatureSet("ml25") as ml25:
-        prefix = ml25.eval_block(rho, sigma, tau, weights, **flags)
-    with libifxc.IFXCFeatureSet("ml26") as ml26:
-        extended = ml26.eval_block(rho, sigma, tau, weights, **flags)
-
-    np.testing.assert_allclose(
-        extended.local_values[:, :66],
-        prefix.local_values,
-        rtol=2e-14,
-        atol=2e-14,
-    )
-    for name in (
-        "d_rho",
-        "d_sigma",
-        "d_tau",
-        "dd_rho_rho",
-        "dd_rho_sigma",
-        "dd_rho_tau",
-        "dd_sigma_sigma",
-        "dd_sigma_tau",
-        "dd_tau_tau",
-    ):
-        # Separate generated derivative kernels can differ by compiler roundoff.
-        np.testing.assert_allclose(
-            getattr(extended, name)[:, :66],
-            getattr(prefix, name),
-            rtol=2e-14,
-            atol=2e-14,
-        )
+@pytest.mark.parametrize("key", ["ml25", "ml26"])
+def test_full_and_contracted_named_calls(spin, key):
+    args = inputs(spin, 9)
+    rng = np.random.default_rng(617)
+    with IFXCFeatureSet(key) as b:
+        nf = b.nfeatures
+        full = b.exc_vxc_fxc(*args, spin=spin)
+        assert full.zk.shape == (9, nf)
+        for name in ("exc", "vxc", "fxc", "exc_vxc", "vxc_fxc"):
+            subset = getattr(b, name)(*args, spin=spin)
+            for field, values in subset.arrays().items():
+                np.testing.assert_allclose(values, getattr(full, field), rtol=2e-12, atol=2e-12)
+        weights = rng.uniform(-.1, .2, 9)
+        expected = weights @ full.zk
+        out = np.empty(nf)
+        assert b.integrate(*args, weights, spin=spin, out=out) is out
+        np.testing.assert_allclose(out, expected, rtol=2e-12, atol=2e-12)
+        coeff = rng.normal(size=(3, nf))
+        jac = MGGAResult()
+        actual = b.vxc_fxc_contracted(*args, coeff, spin=spin, jacobian=jac)
+        for field, values in actual.arrays().items():
+            expected = np.einsum("tf,kgf->tkg", coeff, getattr(full, field))
+            np.testing.assert_allclose(values, expected, rtol=2e-12, atol=2e-12)
+        for field, values in jac.arrays().items():
+            np.testing.assert_allclose(values, getattr(full, field), rtol=2e-12, atol=2e-12)
+        first = b.vxc_contracted(*args, coeff, spin=spin)
+        for field, values in first.arrays().items():
+            np.testing.assert_allclose(values, getattr(actual, field), rtol=2e-12, atol=2e-12)
+        saved = {f: x.copy() for f, x in actual.arrays().items()}
+        assert b.vxc_fxc_contracted(*args, coeff*.5, spin=spin, out=actual) is actual
+        for f, x in actual.arrays().items():
+            np.testing.assert_allclose(x, saved[f]*.5, rtol=2e-12, atol=2e-12)
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-def test_ml26_contracted_first_derivatives_match_full_tensor(spin):
-    rng = np.random.default_rng(2670 + spin)
-    npoints = 4
-    rho_mgga = _random_pyscf_mgga(rng, npoints, spin)
-    weights = rng.uniform(0.05, 0.4, size=npoints)
-    coefficients = rng.normal(size=69)
-
-    from pyscf.ifdft.ifxc import IFXCEvaluator
-
-    evaluator = IFXCEvaluator("ml26")
-    try:
-        if spin == 0:
-            rho, sigma, tau = evaluator._semilocal_input(
-                rho_mgga, spin=spin
-            )
-            gradients = rho_mgga[1:4]
-        else:
-            rho, sigma, tau = evaluator._semilocal_input(
-                rho_mgga, spin=spin
-            )
-            gradients = rho_mgga[:, 1:4]
-        with libifxc.IFXCFeatureSet("ml26") as backend:
-            full = backend.eval_block(
-                rho,
-                sigma,
-                tau,
-                weights,
-                spin=spin,
-                want_first_derivatives=True,
-            )
-            actual = backend.eval_weighted_vvars_from_pyscf_mgga(
-                rho_mgga, weights, coefficients, spin=spin
-            )
-    finally:
-        evaluator.close()
-
-    d_rho = np.tensordot(full.d_rho, coefficients, axes=([1], [0]))
-    d_sigma = np.tensordot(full.d_sigma, coefficients, axes=([1], [0]))
-    d_tau = np.tensordot(full.d_tau, coefficients, axes=([1], [0]))
-    if spin == 0:
-        expected = np.zeros((5, npoints))
-        expected[0] = d_rho[:, 0]
-        expected[1:4] = 2.0 * d_sigma[:, 0] * gradients
-        expected[4] = d_tau[:, 0]
-    else:
-        expected = np.zeros((2, 5, npoints))
-        expected[0, 0] = d_rho[:, 0]
-        expected[1, 0] = d_rho[:, 1]
-        expected[0, 1:4] = (
-            2.0 * d_sigma[:, 0] * gradients[0]
-            + d_sigma[:, 1] * gradients[1]
-        )
-        expected[1, 1:4] = (
-            2.0 * d_sigma[:, 2] * gradients[1]
-            + d_sigma[:, 1] * gradients[0]
-        )
-        expected[0, 4] = d_tau[:, 0]
-        expected[1, 4] = d_tau[:, 1]
-    np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=2e-13)
+def test_prefix_and_third_order(spin):
+    args = inputs(spin, 5)
+    with IFXCFeatureSet("ml25") as a, IFXCFeatureSet("ml26") as b:
+        x = a.exc_vxc_fxc_kxc(*args, spin=spin)
+        y = b.exc_vxc_fxc(*args, spin=spin)
+        for field, value in y.arrays().items():
+            prefix = value[..., :66]
+            np.testing.assert_allclose(prefix, getattr(x, field), rtol=2e-12, atol=2e-12)
+        for operation in ("kxc", "vxc_fxc_kxc"):
+            third = getattr(a, operation)(*args, spin=spin)
+            for field, value in third.arrays().items():
+                np.testing.assert_allclose(value, getattr(x, field), rtol=2e-12, atol=2e-12)
+        with pytest.raises(_libifxc.IFDFTBackendError, match="unsupported derivative"):
+            b.kxc(*args, spin=spin)
 
 
-def _unpack_symmetric(values, dimension):
-    values = np.asarray(values)
-    unpacked = np.empty(
-        (values.shape[0], dimension, dimension), dtype=np.float64
-    )
-    component = 0
-    for row in range(dimension):
-        for column in range(row, dimension):
-            unpacked[:, row, column] = values[:, component]
-            unpacked[:, column, row] = values[:, component]
-            component += 1
-    return unpacked
+def _partial_derivatives(result, variables, order):
+    # Within each named field, spin components are packed in lexicographic
+    # order. For example v2rho2 contains (a,a), (a,b), (b,b).
+    components = defaultdict(list)
+    for indices in combinations_with_replacement(range(len(variables)), order):
+        names = [variables[i] for i in indices]
+        field = f"v{order}"
+        for name in dict.fromkeys(names):
+            count = names.count(name)
+            field += name if count == 1 else f"{name}{count}"
+        components[field].append(indices)
+    partials = {}
+    for field, indices in components.items():
+        partials.update(zip(indices, getattr(result, field), strict=True))
+    return partials
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-def test_ml26_first_and_second_derivatives_match_local_differences(spin):
-    if spin == 0:
-        dimensions = (1, 1, 1)
-        inputs = [
-            np.asarray([[0.73]]),
-            np.asarray([[0.08]]),
-            np.asarray([[0.41]]),
-        ]
-    else:
-        dimensions = (2, 3, 2)
-        inputs = [
-            np.asarray([[0.61], [0.43]]),
-            np.asarray([[0.06], [0.012], [0.045]]),
-            np.asarray([[0.38], [0.27]]),
-        ]
-    weights = np.ones(1)
-
-    with libifxc.IFXCFeatureSet("ml26") as backend:
-        base = backend.eval_block(
-            *inputs,
-            weights,
-            spin=spin,
-            want_local_values=True,
-            want_first_derivatives=True,
-            want_second_derivatives=True,
-        )
-        first = np.concatenate(
-            (base.d_rho[0], base.d_sigma[0], base.d_tau[0]), axis=1
-        )
-        nrho, nsigma, ntau = dimensions
-        nvariables = sum(dimensions)
-        hessian = np.zeros((69, nvariables, nvariables))
-        rho_slice = slice(0, nrho)
-        sigma_slice = slice(nrho, nrho + nsigma)
-        tau_slice = slice(nrho + nsigma, nvariables)
-        hessian[:, rho_slice, rho_slice] = _unpack_symmetric(
-            base.dd_rho_rho[0], nrho
-        )
-        hessian[:, sigma_slice, sigma_slice] = _unpack_symmetric(
-            base.dd_sigma_sigma[0], nsigma
-        )
-        hessian[:, tau_slice, tau_slice] = _unpack_symmetric(
-            base.dd_tau_tau[0], ntau
-        )
-        mixed_blocks = (
-            (
-                rho_slice,
-                sigma_slice,
-                base.dd_rho_sigma[0].reshape(69, nrho, nsigma),
-            ),
-            (
-                rho_slice,
-                tau_slice,
-                base.dd_rho_tau[0].reshape(69, nrho, ntau),
-            ),
-            (
-                sigma_slice,
-                tau_slice,
-                base.dd_sigma_tau[0].reshape(69, nsigma, ntau),
-            ),
-        )
-        for left, right, block in mixed_blocks:
-            hessian[:, left, right] = block
-            hessian[:, right, left] = block.transpose(0, 2, 1)
-
-        np.testing.assert_allclose(
-            hessian, hessian.transpose(0, 2, 1), rtol=2e-14, atol=2e-14
-        )
-        step = 1e-6
-        for variable in range(nvariables):
-            plus = [np.array(values, copy=True) for values in inputs]
-            minus = [np.array(values, copy=True) for values in inputs]
-            component = variable
-            for group, dimension in enumerate(dimensions):
-                if component < dimension:
-                    plus[group][component, 0] += step
-                    minus[group][component, 0] -= step
-                    break
-                component -= dimension
-            flags = dict(
-                spin=spin,
-                want_local_values=True,
-                want_first_derivatives=True,
-            )
-            plus_block = backend.eval_block(
-                *plus, weights, **flags
-            )
-            minus_block = backend.eval_block(
-                *minus, weights, **flags
-            )
-            finite_first = (
-                plus_block.local_values[0]
-                - minus_block.local_values[0]
-            ) / (2.0 * step)
-            plus_first = np.concatenate(
-                (
-                    plus_block.d_rho[0],
-                    plus_block.d_sigma[0],
-                    plus_block.d_tau[0],
-                ),
-                axis=1,
-            )
-            minus_first = np.concatenate(
-                (
-                    minus_block.d_rho[0],
-                    minus_block.d_sigma[0],
-                    minus_block.d_tau[0],
-                ),
-                axis=1,
-            )
-            finite_second = (plus_first - minus_first) / (2.0 * step)
-            np.testing.assert_allclose(
-                first[:, variable],
-                finite_first,
-                rtol=2e-7,
-                atol=5e-9,
-            )
-            np.testing.assert_allclose(
-                hessian[:, :, variable],
-                finite_second,
-                rtol=3e-7,
-                atol=5e-9,
-            )
+def test_ml25_kxc_matches_finite_difference_of_fxc(spin):
+    rho = np.array([[.4, .7], [.31, .53]])[:spin+1]
+    sigma = np.array([[.012, .020], [.003, -.004], [.018, .024]])[:2*spin+1]
+    tau = np.array([[.20, .40], [.15, .27]])[:spin+1]
+    args = (rho, sigma, tau)
+    variables = ["rho"] * len(rho) + ["sigma"] * len(sigma) + ["tau"] * len(tau)
+    step = 2e-6
+    with IFXCFeatureSet("ml25") as backend:
+        third = _partial_derivatives(backend.kxc(*args, spin=spin), variables, 3)
+        # Vary each independent input at both points, keeping the other
+        # inputs fixed. Compare every feature, including mixed-spin partials.
+        for axis, (group, row) in enumerate(
+            (g, r) for g, array in enumerate(args) for r in range(len(array))
+        ):
+            plus = [array.copy() for array in args]
+            minus = [array.copy() for array in args]
+            plus[group][row] += step
+            minus[group][row] -= step
+            upper = _partial_derivatives(backend.fxc(*plus, spin=spin), variables, 2)
+            lower = _partial_derivatives(backend.fxc(*minus, spin=spin), variables, 2)
+            for pair in upper:
+                indices = tuple(sorted((*pair, axis)))
+                difference = (upper[pair] - lower[pair]) / (2 * step)
+                np.testing.assert_allclose(
+                    third[indices], difference, rtol=2e-6, atol=2e-8,
+                    err_msg=f"spin={spin}, derivative inputs={indices}",
+                )
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-def test_ml26_serial_and_openmp_contracted_paths_agree(spin):
-    rng = np.random.default_rng(2690 + spin)
-    npoints = 777
-    rho = _random_pyscf_mgga(rng, npoints, spin)
-    weights = rng.uniform(0.01, 0.2, size=npoints)
-    coefficients = rng.normal(size=69)
-
-    with libifxc.IFXCFeatureSet("ml26") as backend:
+@pytest.mark.parametrize("operation", ["exc_vxc_fxc", "integrate", "vxc_contracted", "vxc_fxc_contracted"])
+def test_threads_subgrids_and_reused_outputs(spin, operation):
+    args = inputs(spin)
+    with IFXCFeatureSet("ml26") as b:
+        rng = np.random.default_rng(771)
+        extra = ([rng.uniform(-.1, .2, args[0].shape[1])] if operation == "integrate" else
+                 [rng.normal(size=(3, 69))] if operation.endswith("contracted") else [])
+        method = getattr(b, operation)
         with lib.with_omp_threads(1):
-            serial_features = backend.eval_features_from_pyscf_mgga(
-                rho, weights, spin=spin
-            )
-            serial_vvars = backend.eval_weighted_vvars_from_pyscf_mgga(
-                rho, weights, coefficients, spin=spin
-            )
+            expected = method(*args, *extra, spin=spin)
         with lib.with_omp_threads(8):
-            parallel_features = backend.eval_features_from_pyscf_mgga(
-                rho, weights, spin=spin
-            )
-            parallel_vvars = backend.eval_weighted_vvars_from_pyscf_mgga(
-                rho, weights, coefficients, spin=spin
-            )
-
-    np.testing.assert_allclose(
-        parallel_features, serial_features, rtol=2e-13, atol=2e-13
-    )
-    np.testing.assert_allclose(
-        parallel_vvars, serial_vvars, rtol=2e-13, atol=2e-13
-    )
-
-
-def test_unknown_feature_set_fails_clearly():
-    with pytest.raises(IFDFTError, match="libifxc bridge call failed"):
-        libifxc.describe_feature_set("does_not_exist")
-
-
-def test_libifxc_block_smoke():
-    rho = np.full((1, 3), 0.7)
-    sigma = np.full((1, 3), 0.2)
-    tau = np.full((1, 3), 0.4)
-    weights = np.array([0.1, 0.2, 0.3])
-
-    with libifxc.IFXCFeatureSet("ml25") as backend:
-        block = backend.eval_block(
-            rho,
-            sigma,
-            tau,
-            weights,
-            spin=0,
-            want_integral_features=True,
-            want_local_values=True,
-            want_first_derivatives=True,
-        )
-
-    assert block.features.shape == (66,)
-    assert block.local_values.shape == (3, 66)
-    assert block.d_rho.shape == (3, 66, 1)
-    assert block.d_sigma.shape == (3, 66, 1)
-    assert block.d_tau.shape == (3, 66, 1)
-    assert np.all(np.isfinite(block.features))
-    assert np.all(np.isfinite(block.local_values))
-    assert np.all(np.isfinite(block.d_rho))
-
-
-def test_feature_set_handle_reuses_evaluator_for_many_blocks():
-    rho = np.full((1, 2), 0.7)
-    sigma = np.full((1, 2), 0.2)
-    tau = np.full((1, 2), 0.4)
-    weights = np.array([0.1, 0.2])
-
-    with libifxc.IFXCFeatureSet("ml25") as backend:
-        for _ in range(100):
-            block = backend.eval_block(rho, sigma, tau, weights, spin=0, want_integral_features=True)
-            assert block.features.shape == (66,)
-            assert np.all(np.isfinite(block.features))
-
-
-def test_weighted_vvars_rks_matches_full_derivative_contraction():
-    rng = np.random.default_rng(31)
-    npoints = 5
-    rho_gradient = rng.normal(size=(3, npoints))
-    rho = rng.uniform(0.3, 1.2, size=(1, npoints))
-    sigma = np.einsum("xg,xg->g", rho_gradient, rho_gradient, optimize=True).reshape(1, npoints)
-    tau = rng.uniform(0.1, 0.9, size=(1, npoints))
-    weights = rng.uniform(0.05, 0.4, size=npoints)
-    coeff = rng.normal(size=66)
-
-    with libifxc.IFXCFeatureSet("ml25") as backend:
-        block = backend.eval_block(rho, sigma, tau, weights, spin=0, want_first_derivatives=True)
-        actual = backend.eval_weighted_vvars(rho, sigma, tau, rho_gradient, weights, coeff, spin=0)
-
-    d_rho = np.tensordot(block.d_rho, coeff, axes=([1], [0]))
-    d_sigma = np.tensordot(block.d_sigma, coeff, axes=([1], [0]))
-    d_tau = np.tensordot(block.d_tau, coeff, axes=([1], [0]))
-    expected = np.zeros((5, npoints))
-    expected[0] = d_rho[:, 0]
-    expected[1:4] = 2.0 * d_sigma[:, 0] * rho_gradient
-    expected[4] = d_tau[:, 0]
-
-    assert actual.shape == (5, npoints)
-    assert np.allclose(actual, expected)
-
-
-def test_weighted_vvars_uks_matches_full_derivative_contraction():
-    rng = np.random.default_rng(32)
-    npoints = 4
-    grad_a = rng.normal(size=(3, npoints))
-    grad_b = rng.normal(size=(3, npoints))
-    rho = rng.uniform(0.2, 1.1, size=(2, npoints))
-    sigma = np.asarray(
-        [
-            np.einsum("xg,xg->g", grad_a, grad_a, optimize=True),
-            np.einsum("xg,xg->g", grad_a, grad_b, optimize=True),
-            np.einsum("xg,xg->g", grad_b, grad_b, optimize=True),
-        ]
-    )
-    tau = rng.uniform(0.1, 0.8, size=(2, npoints))
-    rho_gradient = np.asarray([grad_a, grad_b])
-    weights = rng.uniform(0.05, 0.4, size=npoints)
-    coeff = rng.normal(size=66)
-
-    with libifxc.IFXCFeatureSet("ml25") as backend:
-        block = backend.eval_block(rho, sigma, tau, weights, spin=1, want_first_derivatives=True)
-        actual = backend.eval_weighted_vvars(rho, sigma, tau, rho_gradient, weights, coeff, spin=1)
-
-    d_rho = np.tensordot(block.d_rho, coeff, axes=([1], [0]))
-    d_sigma = np.tensordot(block.d_sigma, coeff, axes=([1], [0]))
-    d_tau = np.tensordot(block.d_tau, coeff, axes=([1], [0]))
-    expected = np.zeros((2, 5, npoints))
-    expected[0, 0] = d_rho[:, 0]
-    expected[1, 0] = d_rho[:, 1]
-    expected[0, 1:4] = 2.0 * d_sigma[:, 0] * grad_a + d_sigma[:, 1] * grad_b
-    expected[1, 1:4] = 2.0 * d_sigma[:, 2] * grad_b + d_sigma[:, 1] * grad_a
-    expected[0, 4] = d_tau[:, 0]
-    expected[1, 4] = d_tau[:, 1]
-
-    assert actual.shape == (2, 5, npoints)
-    assert np.allclose(actual, expected)
-
-
-def _random_pyscf_mgga(rng, npoints, spin):
-    def one_spin():
-        rho = np.empty((6, npoints))
-        rho[0] = rng.uniform(0.2, 1.1, size=npoints)
-        rho[1:4] = rng.normal(scale=0.3, size=(3, npoints))
-        rho[4] = rng.normal(scale=0.1, size=npoints)
-        rho[5] = rng.uniform(0.1, 0.8, size=npoints)
-        return rho
-
-    rho_a = one_spin()
-    if spin == 0:
-        return rho_a
-    return np.asarray([rho_a, one_spin()])
+            actual = method(*args, *extra, spin=spin)
+            if operation == "integrate":
+                np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-12)
+                split = 503
+                pieces = [method(*(a[:, sl] for a in args), extra[0][sl], spin=spin)
+                          for sl in (slice(0, split), slice(split, None))]
+                np.testing.assert_allclose(sum(pieces), actual, rtol=2e-12, atol=2e-12)
+            else:
+                for field, value in actual.arrays().items():
+                    np.testing.assert_allclose(value, getattr(expected, field), rtol=2e-12, atol=2e-12)
+                saved = {f: a.copy() for f, a in actual.arrays().items()}
+                # Direct subinterval writes must neither copy nor touch neighbors.
+                target = MGGAResult(**{f: (a[..., 31:1019] if operation.endswith("contracted")
+                                         else a[..., 31:1019, :])
+                                      for f, a in actual.arrays().items()})
+                for a in target.arrays().values():
+                    a.fill(np.nan)
+                method(*(a[:, 31:1019] for a in args), *extra, spin=spin, out=target)
+                for f, a in actual.arrays().items():
+                    np.testing.assert_allclose(a, saved[f], rtol=2e-12, atol=2e-12)
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-@pytest.mark.parametrize("npoints", [127, 512, 777])
-def test_parallel_pyscf_mgga_features_and_weighted_vvars_match_serial(spin, npoints):
-    rng = np.random.default_rng(4100 + 10 * spin + npoints)
-    rho = _random_pyscf_mgga(rng, npoints, spin)
-    weights = rng.uniform(0.01, 0.2, size=npoints)
-    coeff = rng.normal(size=66)
+def test_empty_vacuum_and_validation(spin):
+    with IFXCFeatureSet("ml26") as b:
+        r, s, t = inputs(spin, 0)
+        assert b.exc(r, s, t, spin=spin).zk.shape == (0, 69)
+        assert not b.integrate(r, s, t, np.empty(0), spin=spin).any()
+        r, s, t = inputs(spin, 4)
+        r[:, :2] = 0
+        output = b.exc_vxc_fxc(r, s, t, spin=spin)
+        for a in output.arrays().values():
+            assert not a[..., :2, :].any()
+            assert np.isfinite(a).all()
+        with pytest.raises(ValueError, match="shape"):
+            b.exc(r, s[:, :3], t, spin=spin)
+        with pytest.raises(ValueError, match="coefficients"):
+            b.vxc_contracted(r, s, t, np.ones(68), spin=spin)
+        bad = MGGAResult(zk=np.empty((4, 69), dtype=np.float32))
+        with pytest.raises(ValueError, match="float64"):
+            b.exc(r, s, t, spin=spin, out=bad)
+        overlap = np.ones((4, 69))
+        with pytest.raises(ValueError, match="overlap"):
+            b.exc(overlap.ravel()[:4*(spin+1)].reshape(spin+1, 4), s, t,
+                  spin=spin, out=MGGAResult(zk=overlap))
+        with pytest.raises(ValueError, match="spin"):
+            b.exc(r, s, t, spin=3)
 
-    with libifxc.IFXCFeatureSet("ml25") as backend:
-        with lib.with_omp_threads(1):
-            serial_features = backend.eval_features_from_pyscf_mgga(rho, weights, spin=spin)
-            serial_vvars = backend.eval_weighted_vvars_from_pyscf_mgga(
-                rho, weights, coeff, spin=spin
-            )
-        with lib.with_omp_threads(32):
-            parallel_features = backend.eval_features_from_pyscf_mgga(rho, weights, spin=spin)
-            parallel_vvars = backend.eval_weighted_vvars_from_pyscf_mgga(
-                rho, weights, coeff, spin=spin
-            )
-            repeated_features = backend.eval_features_from_pyscf_mgga(rho, weights, spin=spin)
 
-    assert np.allclose(parallel_features, serial_features, rtol=2e-13, atol=2e-13)
-    assert np.allclose(parallel_vvars, serial_vvars, rtol=2e-13, atol=2e-13)
-    np.testing.assert_allclose(
-        repeated_features, parallel_features, rtol=2e-13, atol=2e-13
-    )
+def test_concurrent_native_handle_is_reentrant():
+    # Exercise the C guarantee directly; Python evaluators own mutable worker pools.
+    class Model(ct.Structure):
+        _fields_ = [("info", ct.c_void_p), ("impl", ct.c_void_p)]
+
+    class Handle(ct.Structure):
+        _fields_ = [("info", ct.c_void_p), ("impl", ct.c_void_p), ("model", Model)]
+    native = _libifxc._lib
+    native.ifxc_init.argtypes = [ct.POINTER(Handle), ct.c_int, ct.c_int]
+    native.ifxc_end.argtypes = [ct.POINTER(Handle)]
+    native.ifxc_model_init.argtypes = [ct.POINTER(Handle), ct.c_int, ct.c_char_p]
+    native.ifxc_mgga_vxc_fxc.argtypes = [ct.POINTER(Handle), ct.POINTER(_libifxc._Input),
+        ct.POINTER(_libifxc._OUTPUTS[1]), ct.POINTER(_libifxc._OUTPUTS[2])]
+    native.ifxc_mgga_exc.argtypes = [ct.POINTER(Handle), ct.POINTER(_libifxc._Input),
+                                   ct.POINTER(_libifxc._OUTPUTS[0])]
+    h = Handle()
+    assert native.ifxc_init(ct.byref(h), 2, 2) == 0
+    assert native.ifxc_model_init(ct.byref(h), 2, None) == 0
+    r, s, t = inputs(1, 256)
+    inp = _libifxc._Input(256, *map(_libifxc._ptr, (r, s, t)), 0, 0, 0)
+    def call(_):
+        out = np.empty((256, 69))
+        descriptor = _libifxc._OUTPUTS[0](256, _libifxc._ptr(out))
+        assert native.ifxc_mgga_exc(ct.byref(h), ct.byref(inp), ct.byref(descriptor)) == 0
+        return out
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outputs = list(pool.map(call, range(8)))
+        for a in outputs[1:]:
+            np.testing.assert_allclose(a, outputs[0], rtol=2e-12, atol=2e-12)
+    finally:
+        native.ifxc_end(ct.byref(h))
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-@pytest.mark.parametrize("npoints", [127, 777])
-@pytest.mark.parametrize("nbatch", [1, 3])
-def test_parallel_batch_kernels_match_serial_and_reuse_outputs(spin, npoints, nbatch):
-    rng = np.random.default_rng(6200 + 10 * spin + npoints)
-    rho0 = _random_pyscf_mgga(rng, npoints, spin)
-    rho1 = np.stack([_random_pyscf_mgga(rng, npoints, spin) for _ in range(nbatch)])
-    weights = rng.uniform(0.01, 0.2, size=npoints)
-    coefficients = rng.normal(size=(nbatch, 66))
-    response_coeff = rng.normal(size=66)
-    vvar_shape = (nbatch, 5, npoints) if spin == 0 else (nbatch, 2, 5, npoints)
-    kernel_shape = (nbatch, 5, npoints) if spin == 0 else (nbatch, 2, 5, npoints)
+def test_native_api_does_not_depend_on_pyscf_weighting(spin):
+    evaluator = IFXCEvaluator("ml26")
+    rng = np.random.default_rng(115)
+    rho = rng.uniform(.1, .3, (2, 5, 9) if spin else (5, 9))
+    trial = rng.normal(size=rho.shape)*.005
+    weights = rng.uniform(-.1, .3, 9)
+    coefficients = rng.normal(size=69)
+    analytic = evaluator.eval_weighted_second_derivative_response(rho, trial, weights, coefficients, spin=spin)
+    step = 1e-4
+    plus = evaluator.eval_weighted_first_derivatives(rho+step*trial, weights, coefficients, spin=spin)
+    minus = evaluator.eval_weighted_first_derivatives(rho-step*trial, weights, coefficients, spin=spin)
+    np.testing.assert_allclose(analytic, (plus-minus)/(2*step), atol=2e-7, rtol=2e-6)
+    evaluator.close()
 
-    with libifxc.IFXCFeatureSet("ml25") as backend:
-        with lib.with_omp_threads(1):
-            serial_vvars = backend.eval_weighted_vvars_batch_from_pyscf_mgga(
-                rho0, weights, coefficients, spin=spin
-            )
-            serial_kernel, serial_dfeatures = backend.eval_response_batch_from_pyscf_mgga(
-                rho0, rho1, weights, response_coeff, spin=spin
-            )
 
-        vvar_out = np.empty(vvar_shape)
-        kernel_out = np.empty(kernel_shape)
-        dfeature_out = np.empty((nbatch, 66))
-        with lib.with_omp_threads(4):
-            parallel_vvars = backend.eval_weighted_vvars_batch_from_pyscf_mgga(
-                rho0, weights, coefficients, spin=spin, out=vvar_out
-            )
-            parallel_kernel, parallel_dfeatures = backend.eval_response_batch_from_pyscf_mgga(
-                rho0,
-                rho1,
-                weights,
-                response_coeff,
-                spin=spin,
-                out_kernel=kernel_out,
-                out_dfeatures=dfeature_out,
-            )
-            repeated_kernel, repeated_dfeatures = backend.eval_response_batch_from_pyscf_mgga(
-                rho0, rho1, weights, response_coeff, spin=spin
-            )
+@pytest.mark.parametrize("spin", [0, 1])
+def test_directional_derivative_streams_bounded_scratch(spin, monkeypatch):
+    rng = np.random.default_rng(715)
+    n = 4101  # Cross two full scratch blocks and a tail.
+    rho = rng.uniform(.1, .3, (2, 5, n) if spin else (5, n))
+    trial = rng.normal(size=rho.shape)*.005
+    weights = rng.uniform(-.1, .3, n)
+    with IFXCEvaluator("ml26") as evaluator, lib.with_omp_threads(1):
+        original = evaluator._backend.vxc
+        first = original(*evaluator._inputs(rho, spin), spin=spin)
+        direction = evaluator._directions(rho, trial[None], spin)[0]
+        jac = np.concatenate((first.vrho, first.vsigma, first.vtau))
+        expected = np.einsum('kgf,kg,g->f', jac, direction, weights)
+        def bounded(r, s, t, **kwargs):
+            assert r.shape[-1] < n  # Stream bounded blocks rather than the whole grid.
+            return original(r, s, t, **kwargs)
+        monkeypatch.setattr(evaluator._backend, "vxc", bounded)
+        actual = evaluator.eval_feature_directional_derivative(rho, trial, weights, spin=spin)
+        np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-12)
 
-    assert parallel_vvars is vvar_out
-    assert parallel_kernel is kernel_out
-    assert parallel_dfeatures is dfeature_out
-    assert np.allclose(parallel_vvars, serial_vvars, rtol=2e-13, atol=2e-13)
-    assert np.allclose(parallel_kernel, serial_kernel, rtol=2e-13, atol=2e-13)
-    assert np.allclose(parallel_dfeatures, serial_dfeatures, rtol=2e-13, atol=2e-13)
-    np.testing.assert_allclose(
-        repeated_kernel, parallel_kernel, rtol=2e-13, atol=2e-13
+
+@pytest.mark.parametrize('spin', [0, 1])
+@pytest.mark.parametrize('key', ['ml25', 'ml26'])
+def test_full_feature_strides_and_fused_parent_slices(spin, key):
+    n, start, stop = 1073, 17, 1054  # Multiple bridge workers and a tail.
+    args = inputs(spin, n)
+    with IFXCFeatureSet(key) as backend, lib.with_omp_threads(4):
+        nf = backend.nfeatures
+        operation = 'exc_vxc_fxc_kxc' if key == 'ml25' else 'exc_vxc_fxc'
+        reference = getattr(backend, operation)(*args, spin=spin)
+        parents = {name: np.full(a.shape[:-2]+(n+9, nf), np.nan)
+                   for name, a in reference.arrays().items()}
+        views = MGGAResult(**{name: a[..., start:stop, :] for name, a in parents.items()})
+        sliced = tuple(a[:, start:stop] for a in args)
+        getattr(backend, operation)(*sliced, spin=spin, out=views)
+        for name, parent in parents.items():
+            assert getattr(views, name).base is parent
+            np.testing.assert_allclose(parent[..., start:stop, :],
+                getattr(reference, name)[..., start:stop, :], rtol=2e-12, atol=2e-12)
+            assert np.isnan(parent[..., :start, :]).all()
+            assert np.isnan(parent[..., stop:, :]).all()
+        jac = MGGAResult(**{name: getattr(views, name) for name in ('vrho', 'vsigma', 'vtau')})
+        for a in jac.arrays().values():
+            a.fill(np.nan)
+        coefficients = np.arange(2*nf).reshape(2, nf)/nf
+        contracted = backend.vxc_fxc_contracted(*sliced, coefficients, spin=spin, jacobian=jac)
+        for name, a in jac.arrays().items():
+            np.testing.assert_allclose(a, getattr(reference, name)[..., start:stop, :],
+                                       rtol=2e-12, atol=2e-12)
+        for name, a in contracted.arrays().items():
+            expected = np.einsum('tf,kgf->tkg', coefficients,
+                                 getattr(reference, name)[:, start:stop, :])
+            np.testing.assert_allclose(a, expected, rtol=2e-12, atol=2e-12)
+        for parent in parents.values():
+            assert np.isnan(parent[..., :start, :]).all()
+            assert np.isnan(parent[..., stop:, :]).all()
+
+
+def test_full_output_validation_rejects_old_and_irregular_layouts():
+    with IFXCFeatureSet('ml26') as backend:
+        args = inputs(1, 4)
+        for bad in (np.empty((69, 4)), np.empty((4, 138))[:, ::2],
+                    np.empty((8, 69))[::2], np.empty((4, 69))[:, ::-1]):
+            with pytest.raises(ValueError):
+                backend.exc(*args, spin=1, out=MGGAResult(zk=bad))
+        bad = np.empty((4, 69))
+        bad.flags.writeable = False
+        with pytest.raises(ValueError, match='writable'):
+            backend.exc(*args, spin=1, out=MGGAResult(zk=bad))
+        # Different component strides within the same order cannot share ld.
+        outputs = MGGAResult(vrho=np.full((2, 7, 69), np.nan)[:, :4],
+                             vsigma=np.full((3, 8, 69), np.nan)[:, :4],
+                             vtau=np.full((2, 7, 69), np.nan)[:, :4])
+        with pytest.raises(ValueError, match='leading dimension'):
+            backend.vxc(*args, spin=1, out=outputs)
+        assert all(np.isnan(a).all() for a in outputs.arrays().values())
+
+
+@pytest.mark.parametrize('api,version,message', [
+    (6, (2, 1, 0), 'API version 7'),
+    (7, (2, 1, 0), r'libifxc >=3\.0\.0'),
+    (7, (4, 0, 0), r'libifxc >=3\.0\.0'),
+])
+def test_binding_rejects_incompatible_backend_before_evaluation(monkeypatch, api, version, message):
+    import importlib.util
+    import sys
+    from types import SimpleNamespace
+
+    backend = SimpleNamespace(
+        IFDFT_ifxc_api_version=lambda: api,
+        ifxc_version_major=lambda: version[0],
+        ifxc_version_minor=lambda: version[1],
+        ifxc_version_patch=lambda: version[2],
     )
-    np.testing.assert_allclose(
-        repeated_dfeatures, parallel_dfeatures, rtol=2e-13, atol=2e-13
-    )
-
-
-def test_many_streamed_blocks_keep_bounded_scratch_and_do_not_spill(tmp_path, monkeypatch):
-    statm = Path("/proc/self/statm")
-    if not statm.exists():
-        pytest.skip("RSS regression requires Linux /proc")
-
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    rng = np.random.default_rng(5112)
-    npoints = 1024
-    rho = _random_pyscf_mgga(rng, npoints, spin=1)
-    weights = rng.uniform(0.01, 0.2, size=npoints)
-    coeff = rng.normal(size=66)
-    feature_out = np.empty(66)
-    vvar_out = np.empty((2, 5, npoints))
-
-    def rss_bytes():
-        resident_pages = int(statm.read_text().split()[1])
-        return resident_pages * os.sysconf("SC_PAGE_SIZE")
-
-    with libifxc.IFXCFeatureSet("ml25") as backend, lib.with_omp_threads(8):
-        # Warm every worker and allocate the maximum per-block scratch first.
-        backend.eval_features_from_pyscf_mgga(rho, weights, spin=1, out=feature_out)
-        backend.eval_weighted_vvars_from_pyscf_mgga(
-            rho, weights, coeff, spin=1, out=vvar_out
-        )
-        rss_before = rss_bytes()
-        for _ in range(50):
-            backend.eval_features_from_pyscf_mgga(rho, weights, spin=1, out=feature_out)
-            backend.eval_weighted_vvars_from_pyscf_mgga(
-                rho, weights, coeff, spin=1, out=vvar_out
-            )
-        rss_after = rss_bytes()
-
-    assert rss_after - rss_before < 16 * 1024**2
-    assert not any(tmp_path.iterdir())
+    monkeypatch.setattr(lib, 'load_library', lambda _: backend)
+    name = 'pyscf.ifdft._incompatible_binding_test'
+    spec = importlib.util.spec_from_file_location(name, _libifxc.__file__)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    with pytest.raises(ImportError, match=message):
+        spec.loader.exec_module(module)

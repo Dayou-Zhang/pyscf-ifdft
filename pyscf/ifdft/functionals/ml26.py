@@ -1,8 +1,10 @@
-"""Composite feature evaluator for fixed-density ML26 energies.
+"""Composite feature evaluator for the ground-state ML26 functional.
 
-The Rung3.5 formulas and stretched-AO construction in this module are adapted
-from ``pyscf-r35dft`` (Apache License 2.0). Public calculations use the value
-path; derivative helpers remain private functional infrastructure.
+The Rung-3.5 formulas and stretched atomic-orbital construction are adapted
+from ``pyscf-r35dft`` (Apache License 2.0). The NGA coefficient is 0.893686,
+and the ELF density floor is 1e-6. Fixed-density calculations evaluate
+feature values; self-consistent RIF and UIF calculations also evaluate
+the derivatives needed for the potential and response.
 """
 
 from __future__ import annotations
@@ -20,13 +22,28 @@ from ..features import build_context
 from ..features import FeatureSetInfo
 from ..grids import grids_are_equivalent
 from ..ifxc import IFXCEvaluator
-from ..mixers.base import MixerResult
+from .._libifxc import _model_info
+from .._ao_contraction import _dot_ao_ao_sparse, _tau_dot_sparse
+from .._native_ml26 import R35Block, _ELF_DENSITY_FLOOR, _NGA_B10
+
+_MODEL_INFO = _model_info(2)
 
 
 _BETAS = (0.1, 0.2, 1.0, 3.0)
 _BETA_TAGS = ("0p1", "0p2", "1p0", "3p0")
-_ML25_NFEATURES = 66
+_SLOTS = {name: i for i, name in enumerate(_MODEL_INFO["feature_names"])}
+_R35_SLOTS = np.array([[_SLOTS[f"r35_2_beta{tag}_{kind}"]
+                        for kind in ("local_hybrid", "b05")] for tag in _BETA_TAGS])
+_VV10_SLOT = _SLOTS["vv10"]
+_HF_SLOT = _SLOTS["e_hf_exchange"]
 _NMAX = 0.6
+# NGA and e35 share this density floor.
+_R35_DENSITY_FLOOR = 1e-10
+_NGA_COEFFICIENTS = (
+    (1.0, 1.3493, 0.0),
+    (_NGA_B10, 3.642, 0.0),
+    (0.889355, 0.0, 0.06202),
+)
 _M11PO_C = np.asarray(
     (-0.170265960, 0.32610431, 0.0, 0.173830277, -0.337808383),
     dtype=np.float64,
@@ -35,6 +52,32 @@ _M11PO_D = np.asarray(
     (0.0, -0.002379857, 2.026450260, -0.943023593, -4.195668115),
     dtype=np.float64,
 )
+
+
+def _primary_block_memory(max_memory, nao, nspin, nvectors, *, response=False):
+    """Translate the available MB to NumInt's five-AO-array block estimate.
+
+    NumInt budgets four AO derivatives and one scratch array. Rung3.5 also
+    holds stretched AOs and reference/trial AO-density products. Building a
+    trial batch can briefly retain the previous batch, the individual new
+    products, and their stacked copy. Reserve for that peak, not just the
+    arrays left after assignment. The potential pass has no trial products.
+
+    Conservatively allow 32 KiB per point for feature first derivatives and
+    response scratch, plus density-coordinate arrays and the two real Rung3.5
+    HVP outputs (24 doubles per point) for each vector. The native directional
+    kernel uses fixed point-local scratch per thread; the allowance also
+    covers its shared curvature cache (60 doubles per grid point). Feature
+    Hessians are separately chunked by SemilocalResponse. Callers subtract
+    retained quadrature caches before this calculation. NumInt's minimum
+    block size still applies when the requested memory cannot fit a block.
+    """
+    ao_arrays = 6 + nspin * (1 + 3 * nvectors) if response else 6 + 2 * nspin
+    point_bytes = 8 * (ao_arrays * nao + 4096 + 128 * nvectors)
+    # Output matrices, their Hermitian sums, and density-matrix scratch.
+    matrix_bytes = 5 * nspin * nvectors * nao**2 * 8
+    remaining = max(0., max_memory - matrix_bytes / 1e6)
+    return remaining * (5 * nao * 8) / point_bytes
 
 
 def _stretch_ao_molecule(mol, beta: float):
@@ -46,8 +89,10 @@ def _stretch_ao_molecule(mol, beta: float):
                 "ML26 Rung3.5 features require at most one contraction per shell"
             )
 
+    # Rebuilding can reorder element-specific data after a checkpoint load.
+    # Preserve the original shell offsets and own the buffer we modify.
     stretched = mol.copy()
-    stretched.build()
+    stretched._env = mol._env.copy()
     original_env = mol._env.copy()
     for shell in range(stretched.nbas):
         angular_momentum = stretched._bas[shell, gto.ANG_OF]
@@ -71,17 +116,10 @@ def _stretch_ao_molecule(mol, beta: float):
 def _nga_energy(rho: np.ndarray, beta: float) -> np.ndarray:
     a01 = (4.0 * math.pi / 3.0) ** (2.0 / 3.0)
     a11 = 4.869
-    # ML26 is pinned to the coefficient used to generate its development
-    # reference vectors.  This predates a later pyscf-r35dft NGA correction.
-    coefficients = (
-        (1.0, 1.3493, 0.0),
-        (0.893696, 3.642, 0.0),
-        (0.889355, 0.0, 0.06202),
-    )
     cl = -(3.0 / 4.0) * (6.0 / math.pi) ** (1.0 / 3.0)
     y2_factor = beta**-1 * (4.0 * math.pi / 3.0) ** (2.0 / 3.0)
 
-    density = np.maximum(rho[:, 0], 1e-10)
+    density = np.maximum(rho[:, 0], _R35_DENSITY_FLOOR)
     gradient_squared = np.maximum(np.sum(rho[:, 1:4] ** 2, axis=1), 1e-12)
     x32 = gradient_squared**0.75 / density**2
     y2 = y2_factor * density ** (2.0 / 3.0)
@@ -90,7 +128,7 @@ def _nga_energy(rho: np.ndarray, beta: float) -> np.ndarray:
     for y_power in range(3):
         for x_power in range(3):
             denominator += (
-                coefficients[y_power][x_power]
+                _NGA_COEFFICIENTS[y_power][x_power]
                 * x32**x_power
                 * y2**y_power
             )
@@ -99,7 +137,7 @@ def _nga_energy(rho: np.ndarray, beta: float) -> np.ndarray:
 
 def _one_minus_elf(rho: np.ndarray, factor: float) -> np.ndarray:
     ctl = 0.3 * (6.0 * math.pi**2) ** (2.0 / 3.0)
-    density = np.maximum(rho[:, 0], 1e-10)
+    density = np.maximum(rho[:, 0], _ELF_DENSITY_FLOOR)
     tau = np.maximum(rho[:, 5], 1e-10)
     gradient_squared = np.sum(rho[:, 1:4] ** 2, axis=1)
     tau_weizsaecker = gradient_squared / (8.0 * density)
@@ -110,7 +148,7 @@ def _one_minus_elf(rho: np.ndarray, factor: float) -> np.ndarray:
 
 def _r35_values(rho: np.ndarray, beta: float) -> tuple[np.ndarray, np.ndarray]:
     """Return pointwise ``(local_hybrid_by_spin, b05)`` values."""
-    density = np.maximum(rho[:, 0], 1e-10)
+    density = np.maximum(rho[:, 0], _R35_DENSITY_FLOOR)
     eta = np.maximum(np.abs(rho[:, 6]), 1e-10)
     e35 = -(density ** (2.0 / 3.0)) * eta ** (4.0 / 3.0)
     enga = _nga_energy(rho, beta)
@@ -157,11 +195,11 @@ def _r35_values_and_derivatives(
     grad = rho[:, 1:4]
     tauraw = rho[:, 5]
     etaraw = rho[:, 6]
-    n_active = np.real(nraw) > 1e-10
+    n_active = np.real(nraw) > _R35_DENSITY_FLOOR
     n = (
-        np.where(n_active, nraw, 1e-10)
+        np.where(n_active, nraw, _R35_DENSITY_FLOOR)
         if complex_step
-        else np.maximum(nraw, 1e-10)
+        else np.maximum(nraw, _R35_DENSITY_FLOOR)
     )
     eta_sign = np.sign(np.real(etaraw))
     eta_active = np.abs(np.real(etaraw)) > 1e-10
@@ -206,18 +244,13 @@ def _r35_values_and_derivatives(
 
     a01 = (4.0 * math.pi / 3.0) ** (2.0 / 3.0)
     a11 = 4.869
-    coefficients = (
-        (1.0, 1.3493, 0.0),
-        (0.893696, 3.642, 0.0),
-        (0.889355, 0.0, 0.06202),
-    )
     numerator = y * (a01 + a11 * x)
     denominator = np.full_like(numerator, 1e-22)
     denominator_x = np.zeros_like(numerator)
     denominator_y = np.zeros_like(numerator)
     for y_power in range(3):
         for x_power in range(3):
-            coefficient = coefficients[y_power][x_power]
+            coefficient = _NGA_COEFFICIENTS[y_power][x_power]
             denominator += coefficient * x**x_power * y**y_power
             if x_power:
                 denominator_x += (
@@ -281,24 +314,26 @@ def _r35_values_and_derivatives(
 
     def one_minus_elf(factor):
         ctl = 0.3 * (6.0 * math.pi**2) ** (2.0 / 3.0)
+        elf_n_active = np.real(nraw) > _ELF_DENSITY_FLOOR
+        elf_n = np.where(elf_n_active, nraw, _ELF_DENSITY_FLOOR)
         tau_active = np.real(tauraw) > 1e-10
         tau = (
             np.where(tau_active, tauraw, 1e-10)
             if complex_step
             else np.maximum(tauraw, 1e-10)
         )
-        a = tau - p_raw / (8.0 * n)
-        q = a / (ctl * n ** (5.0 / 3.0))
+        a = tau - p_raw / (8.0 * elf_n)
+        q = a / (ctl * elf_n ** (5.0 / 3.0))
         dq = np.zeros_like(de35)
         dq[:, 0] = (
-            p_raw / (8.0 * n**2) * n_active
-            - a * (5.0 / 3.0) / n * n_active
-        ) / (ctl * n ** (5.0 / 3.0))
+            p_raw / (8.0 * elf_n**2) * elf_n_active
+            - a * (5.0 / 3.0) / elf_n * elf_n_active
+        ) / (ctl * elf_n ** (5.0 / 3.0))
         dq[:, 1:4] = (
-            -grad / (4.0 * n[:, None, :])
-            / (ctl * n[:, None, :] ** (5.0 / 3.0))
+            -grad / (4.0 * elf_n[:, None, :])
+            / (ctl * elf_n[:, None, :] ** (5.0 / 3.0))
         )
-        dq[:, 4] = tau_active / (ctl * n ** (5.0 / 3.0))
+        dq[:, 4] = tau_active / (ctl * elf_n ** (5.0 / 3.0))
         elf = 1.0 / (1.0 + q * q)
         value = 1.0 - factor * elf
         derivative = (
@@ -383,6 +418,20 @@ def _r35_values_and_derivatives(
     return local_hybrid, b05, dlocal_hybrid, db05
 
 
+def _r35_hessian_direction(
+    rho: np.ndarray, direction: np.ndarray, beta: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return directional derivatives of the two Rung3.5 gradients.
+
+    The native analytic kernel evaluates the Hessian-vector product without
+    perturbing the density. Response calculations reuse its preparation and
+    evaluate all trial directions in one batch.
+    """
+    local, b05 = R35Block(rho, deriv=True).hessian_direction(
+        rho, np.asarray(direction)[None], beta)
+    return local[0], b05[0]
+
+
 def _r35_rho(
     semilocal_rho: np.ndarray, eta: np.ndarray, *, out=None
 ) -> np.ndarray:
@@ -415,6 +464,19 @@ def _r35_ao_dm(
     )
 
 
+def _mixed_ao_screen(stretched_mol, coords, original_mask, cutoff):
+    """Conservative bins for both bases in a primary/stretched AO product.
+
+    A primary-basis zero does not imply a stretched-basis zero. In particular,
+    reusing the primary mask makes results depend on block_loop's choice to
+    retain or discard that mask. No mask is needed for its dense path.
+    """
+    if original_mask is None:
+        return None
+    stretched_mask = numint.make_mask(stretched_mol, coords, cutoff=cutoff)
+    return np.maximum(original_mask[:len(stretched_mask)], stretched_mask)
+
+
 def _eta35_from_ao_dm(
     stretched_ao: np.ndarray, ao_dm: np.ndarray
 ) -> np.ndarray:
@@ -424,7 +486,7 @@ def _eta35_from_ao_dm(
 def _eta35(
     mol, ao: np.ndarray, stretched_ao: np.ndarray, dm: np.ndarray, mask
 ) -> np.ndarray:
-    """Reference-compatible eta helper retained for focused tests."""
+    """Evaluate eta from atomic orbitals, stretched orbitals, and a density matrix."""
     return _eta35_from_ao_dm(
         stretched_ao, _r35_ao_dm(mol, ao[0], dm, mask)
     )
@@ -483,7 +545,7 @@ def _contract_vv10_potential(
         aow = numint._scale_ao_sparse(
             ao[:4], weighted[:4], mask, ao_loc, out=aow
         )
-        numint._dot_ao_ao_sparse(
+        _dot_ao_ao_sparse(
             ao[0],
             aow,
             None,
@@ -540,7 +602,7 @@ def _vv10_energy_and_potential(
 
 
 def _hf_exchange_energy(mol, dm, *, spin: int, method=None) -> float:
-    """Return the Hartree–Fock exchange energy used as ML26's final feature."""
+    """Return the Hartree-Fock exchange energy used as ML26's final feature."""
     if method is None:
         method = scf.UHF(mol) if spin else scf.RHF(mol)
 
@@ -559,27 +621,6 @@ def _hf_exchange_energy(mol, dm, *, spin: int, method=None) -> float:
             + np.einsum("ij,ji->", spin_dm[1], vk[1], optimize=True)
         )
     )
-
-
-class _FixedGradientModel:
-    """Private linear model used to contract one feature coefficient vector."""
-
-    def __init__(self, coefficients):
-        self.coefficients = np.asarray(
-            coefficients, dtype=np.float64
-        ).reshape(-1)
-
-    @staticmethod
-    def select_features(features):
-        return np.asarray(features, dtype=np.float64)
-
-    def evaluate(
-        self, features, *, order, need_energy, context=None, out=None
-    ):
-        return MixerResult(
-            energy=0.0 if need_energy else None,
-            gradient=np.array(self.coefficients, copy=True),
-        )
 
 
 def _density_orbitals(dm):
@@ -631,35 +672,65 @@ def _vv10_response(
 
 class ML26FeatureEvaluator:
     feature_set = "ml26"
+    feature_version = _MODEL_INFO["feature_version"]
     requires_nlc_grid = True
+
+    def _make_orbital_response(self, method, occupied, virtual, *, singlet, max_memory):
+        from ._ml26_orbital import ML26OrbitalResponse
+        try:
+            return ML26OrbitalResponse(self, method, occupied, virtual,
+                                      singlet=singlet, max_memory=max_memory)
+        except MemoryError:
+            # Both a budget rejection and a failed allocation use the same
+            # complete AO response chain through the caller's fallback.
+            return None
+
+    def _prepare_r35(self, rho, *, deriv):
+        if not self._native_r35:
+            return None
+        return R35Block(rho, deriv=deriv)
+
+    def _evaluate_r35(self, rho, beta, *, deriv=True, prepared=None):
+        if self._native_r35 and not np.iscomplexobj(rho):
+            if prepared is None:
+                prepared = self._prepare_r35(rho, deriv=deriv)
+            return prepared.evaluate(rho, beta)
+        evaluate = _r35_values_and_derivatives if deriv else _r35_values
+        return evaluate(rho, beta)
+
+    def _evaluate_vv10(self, rho, coords, weights, *, deriv, max_memory):
+        if self._native_vv10:
+            from .._native_ml26 import vv10
+            energy, potential, stats = vv10(rho, coords, weights, deriv=deriv, max_memory=max_memory)
+            self._last_vv10_stats = stats
+            return (energy, potential) if deriv else energy
+        self._last_vv10_stats = {}
+        return (_vv10_energy_and_potential if deriv else _vv10_energy)(rho, coords, weights)
+
+    def _apply_vv10_response(self, cache, mol, grids, dm0, trials, max_memory):
+        prepared = cache.get("vv10_response")
+        if prepared is not None:
+            result = prepared.apply(trials)
+            self._last_vv10_response_stats = dict(prepared.stats)
+            return result
+        return _vv10_response(mol, grids, dm0, trials, mo_coeff=cache["mo_coeff"],
+                              mo_occ=cache["mo_occ"], max_memory=max_memory)
 
     def __init__(self):
         self._semilocal = IFXCEvaluator("ml26")
+        # Production-validated defaults; private switches support benchmark ablations.
+        self._compact_spin_replay = True
+        # Controls values/first derivatives only; HVPs are always analytic native.
+        self._native_r35 = True
+        self._native_vv10 = True
+        self._cache_vv10_response = True
+        self._cache_semilocal_response = True
         self._stretched_cache_key = None
         self._stretched_molecules = None
         self._stretched_pair_masks = None
-        self._grid_equivalence_key = None
-        self._grid_equivalence_value = None
         self.last_timing = None
-        semilocal_labels = self._semilocal.feature_labels()
-        if len(semilocal_labels) != _ML25_NFEATURES + 3:
-            raise RuntimeError(
-                "libifxc ML26 semilocal backend must provide 69 features"
-            )
-        r35_labels = tuple(
-            label
-            for tag in _BETA_TAGS
-            for label in (
-                f"r35_2_beta{tag}_local_hybrid",
-                f"r35_2_beta{tag}_b05",
-            )
-        )
-        self._labels = (
-            tuple(semilocal_labels[:_ML25_NFEATURES])
-            + r35_labels
-            + tuple(semilocal_labels[_ML25_NFEATURES:])
-            + ("vv10", "e_hf_exchange")
-        )
+        self._labels = _MODEL_INFO["feature_names"]
+        self._local_to_model = _MODEL_INFO["local_to_model"]
         self.info = FeatureSetInfo(
             key=self.feature_set,
             name="ML26 composite integral features",
@@ -684,12 +755,8 @@ class ML26FeatureEvaluator:
 
     @staticmethod
     def _geometry_key(mol):
-        return (
-            id(mol),
-            bool(mol.cart),
-            int(mol.nbas),
-            tuple(np.asarray(mol.atom_coords(), dtype=np.float64).reshape(-1)),
-        )
+        from ..numint import IntegralFeatureNumInt
+        return IntegralFeatureNumInt._mol_identity(mol)
 
     def _stretched_data(self, mol, cutoff):
         key = (self._geometry_key(mol), float(cutoff))
@@ -712,29 +779,15 @@ class ML26FeatureEvaluator:
         return self._stretched_molecules, self._stretched_pair_masks
 
     def _uses_fused_nlc_grid(self, grids, nlcgrids):
-        key = (
-            id(grids),
-            id(getattr(grids, "coords", None)),
-            id(getattr(grids, "weights", None)),
-            id(nlcgrids),
-            id(getattr(nlcgrids, "coords", None)),
-            id(getattr(nlcgrids, "weights", None)),
-        )
-        if key != self._grid_equivalence_key:
-            self._grid_equivalence_key = key
-            self._grid_equivalence_value = grids_are_equivalent(
-                grids, nlcgrids
-            )
-        return bool(self._grid_equivalence_value)
+        return grids_are_equivalent(grids, nlcgrids)
 
-    @staticmethod
-    def _semilocal_coefficients(coefficients):
+    def _semilocal_coefficients(self, coefficients):
         coefficients = np.asarray(coefficients, dtype=np.float64).reshape(-1)
         if coefficients.size != 79:
             raise ValueError(
                 f"ML26 composite potential expects 79 coefficients, got {coefficients.size}"
             )
-        return np.concatenate((coefficients[:66], coefficients[74:77]))
+        return coefficients[self._local_to_model]
 
     @staticmethod
     def _unsupported(*args, **kwargs):
@@ -763,6 +816,7 @@ class ML26FeatureEvaluator:
         coefficients,
         hermi,
         max_memory,
+        semilocal_cache=None,
     ):
         """Contract semilocal and Rung3.5 response and feature directions."""
         coefficients = np.asarray(
@@ -819,8 +873,21 @@ class ML26FeatureEvaluator:
         dfeatures = np.zeros((ntrial, 79), dtype=np.float64)
         aow = None
 
+        offset = 0
+
+        def semilocal_response(rho, trials, weight):
+            if semilocal_cache is not None:
+                return semilocal_cache.apply(offset, rho, trials, weight)
+            return self._semilocal.eval_response_batch(
+                rho, trials, weight, semilocal_coefficients, spin=spin)
+
+        block_memory = max_memory
+        if semilocal_cache is not None:
+            block_memory -= semilocal_cache.reserved_bytes / 1e6
+        block_memory = _primary_block_memory(
+            block_memory, nao, spin + 1, ntrial, response=True)
         for ao, mask, weight, coords in ni.block_loop(
-            mol, grids, nao, 1, max_memory=max_memory
+            mol, grids, nao, 1, max_memory=block_memory
         ):
             ngrid = weight.size
             if spin == 0:
@@ -832,12 +899,10 @@ class ML26FeatureEvaluator:
                     ]
                 )
                 wv_batch, semilocal_dfeatures = (
-                    self._semilocal.eval_response_batch(
+                    semilocal_response(
                         rho0,
                         rho1,
                         weight,
-                        semilocal_coefficients,
-                        spin=0,
                     )
                 )
                 spin_rho0 = np.asarray((0.5 * rho0, 0.5 * rho0))
@@ -871,12 +936,10 @@ class ML26FeatureEvaluator:
                     ]
                 )
                 wv_batch, semilocal_dfeatures = (
-                    self._semilocal.eval_response_batch(
+                    semilocal_response(
                         (rho_a0, rho_b0),
                         (rho_a1, rho_b1),
                         weight,
-                        semilocal_coefficients,
-                        spin=1,
                     )
                 )
                 wv_batch = np.moveaxis(wv_batch, 1, 0)
@@ -907,11 +970,14 @@ class ML26FeatureEvaluator:
                         for spin_index in range(2)
                     ]
                 )
-            dfeatures[:, :66] += semilocal_dfeatures[:, :66]
-            dfeatures[:, 74:77] += semilocal_dfeatures[:, 66:]
+            dfeatures[:, self._local_to_model] += semilocal_dfeatures
 
             eta0 = np.zeros((2, ngrid), dtype=np.float64)
             r35_rho0 = _r35_rho(spin_rho0, eta0)
+            prepared_r35 = self._prepare_r35(r35_rho0, deriv=True)
+            response_r35 = prepared_r35
+            if response_r35 is None:
+                response_r35 = R35Block(r35_rho0, deriv=True)
             for beta_index, (
                 beta,
                 stretched_mol,
@@ -919,11 +985,12 @@ class ML26FeatureEvaluator:
             ) in enumerate(
                 zip(_BETAS, stretched_molecules, stretched_pair_masks)
             ):
+                mixed_mask = _mixed_ao_screen(stretched_mol, coords, mask, grids.cutoff)
                 stretched_ao = ni.eval_ao(
                     stretched_mol,
                     coords,
                     deriv=0,
-                    non0tab=mask,
+                    non0tab=mixed_mask,
                     cutoff=grids.cutoff,
                 )
                 if spin == 0:
@@ -961,8 +1028,8 @@ class ML26FeatureEvaluator:
                                 )
                             )
                 r35_rho0[:, 6] = eta0
-                _, _, dlocal, db05 = _r35_values_and_derivatives(
-                    r35_rho0, beta
+                _, _, dlocal, db05 = self._evaluate_r35(
+                    r35_rho0, beta, prepared=prepared_r35
                 )
                 r35_direction = np.zeros(
                     (ntrial, 2, 7, ngrid), dtype=np.float64
@@ -973,8 +1040,7 @@ class ML26FeatureEvaluator:
                 compact_direction = r35_direction[
                     :, :, (0, 1, 2, 3, 5, 6)
                 ]
-                local_index = 66 + 2 * beta_index
-                b05_index = local_index + 1
+                local_index, b05_index = _R35_SLOTS[beta_index]
                 dfeatures[:, local_index] += np.einsum(
                     "sxg,tsxg,g->t",
                     dlocal,
@@ -990,24 +1056,19 @@ class ML26FeatureEvaluator:
                     optimize=True,
                 )
 
+                dlocal_batch, db05_batch = response_r35.hessian_direction(
+                    r35_rho0, r35_direction, beta)
                 for index in range(ntrial):
                     direction = r35_direction[index]
                     amplitude = float(np.max(np.abs(direction)))
                     if amplitude == 0.0:
                         continue
-                    step = 1e-20
-                    _, _, dlocal_step, db05_step = (
-                        _r35_values_and_derivatives(
-                            r35_rho0 + 1j * step * direction,
-                            beta,
-                        )
-                    )
                     response_derivative = (
                         coefficients[local_index]
-                        * np.imag(dlocal_step)
+                        * dlocal_batch[index]
                         + coefficients[b05_index]
-                        * np.imag(db05_step)
-                    ) / step
+                        * db05_batch[index]
+                    )
                     if spin == 0:
                         response_derivative = 0.5 * (
                             response_derivative[0]
@@ -1023,14 +1084,14 @@ class ML26FeatureEvaluator:
                             * response_derivative[5]
                         )
                         aow = numint._scale_ao_sparse(
-                            ao[0], eta_weight, mask, ao_loc, out=aow
+                            ao[0], eta_weight, mixed_mask, ao_loc, out=aow
                         )
-                        numint._dot_ao_ao_sparse(
+                        _dot_ao_ao_sparse(
                             stretched_ao,
                             aow,
                             None,
                             nbins,
-                            mask,
+                            mixed_mask,
                             stretched_pair_mask,
                             ao_loc,
                             hermi=0,
@@ -1050,16 +1111,16 @@ class ML26FeatureEvaluator:
                             aow = numint._scale_ao_sparse(
                                 ao[0],
                                 eta_weight,
-                                mask,
+                                mixed_mask,
                                 ao_loc,
                                 out=aow,
                             )
-                            numint._dot_ao_ao_sparse(
+                            _dot_ao_ao_sparse(
                                 stretched_ao,
                                 aow,
                                 None,
                                 nbins,
-                                mask,
+                                mixed_mask,
                                 stretched_pair_mask,
                                 ao_loc,
                                 hermi=0,
@@ -1074,7 +1135,7 @@ class ML26FeatureEvaluator:
                     aow = numint._scale_ao_sparse(
                         ao[:4], weighted[:4], mask, ao_loc, out=aow
                     )
-                    numint._dot_ao_ao_sparse(
+                    _dot_ao_ao_sparse(
                         ao[0],
                         aow,
                         None,
@@ -1085,7 +1146,7 @@ class ML26FeatureEvaluator:
                         hermi=0,
                         out=vmat[index],
                     )
-                    numint._tau_dot_sparse(
+                    _tau_dot_sparse(
                         ao,
                         ao,
                         weighted[4],
@@ -1108,7 +1169,7 @@ class ML26FeatureEvaluator:
                             ao_loc,
                             out=aow,
                         )
-                        numint._dot_ao_ao_sparse(
+                        _dot_ao_ao_sparse(
                             ao[0],
                             aow,
                             None,
@@ -1119,7 +1180,7 @@ class ML26FeatureEvaluator:
                             hermi=0,
                             out=vmat[spin_index, index],
                         )
-                        numint._tau_dot_sparse(
+                        _tau_dot_sparse(
                             ao,
                             ao,
                             weighted[4],
@@ -1129,6 +1190,7 @@ class ML26FeatureEvaluator:
                             ao_loc,
                             out=vtau[spin_index, index],
                         )
+            offset += ngrid
         if spin == 0:
             vmat = lib.hermi_sum(vmat, axes=(0, 2, 1)) + vtau
         else:
@@ -1153,7 +1215,7 @@ class ML26FeatureEvaluator:
         ni = method._numint
         mol = method.mol
         reference = ni._matching_reference_state(
-            mol, grids, dm0, spin=spin
+            mol, grids, dm0, spin=spin, nlcgrids=nlcgrids
         )
         if reference is None:
             features, _ = ni.integrate_features(
@@ -1167,59 +1229,63 @@ class ML26FeatureEvaluator:
             )
         else:
             features = reference.features
-        result = method.if_model.evaluate(
-            features,
-            order=2,
-            need_energy=False,
-            context=build_context(
-                mol, spin_polarized=bool(spin), grids=grids
-            ),
-        )
-        raw_k = np.asarray(
-            method.get_k(mol, dm0, hermi=1), dtype=np.float64
-        )
-        dm_total = (
-            np.asarray(dm0)
-            if spin == 0
-            else np.asarray(dm0[0]) + np.asarray(dm0[1])
-        )
-        vv10_rho = _collect_total_gga_density(
-            ni,
-            mol,
-            nlcgrids,
-            dm_total,
-            hermi=1,
-            max_memory=max_memory,
-        )
-        _, vv10_vxc = _vv10_energy_and_potential(
-            vv10_rho,
-            np.asarray(nlcgrids.coords),
-            np.asarray(nlcgrids.weights),
-        )
-        vv10_vmat = _contract_vv10_potential(
-            ni,
-            mol,
-            nlcgrids,
-            vv10_vxc,
-            max_memory=max_memory,
-        )
+        if reference is not None and reference.mixer_hessian is not None:
+            gradient, hessian = reference.mixer_gradient, reference.mixer_hessian
+        else:
+            result = method.if_model.evaluate(
+                features,
+                order=2,
+                need_energy=False,
+                context=build_context(
+                    mol, spin_polarized=bool(spin), grids=grids
+                ),
+            )
+            gradient, hessian = result.gradient, result.hessian
+            if reference is not None:
+                ni._store_reference_state(
+                    mol, grids, dm0, spin=spin, features=features,
+                    mixer_gradient=gradient, mixer_hessian=hessian,
+                    full_mixer_gradient=method.if_model.to_backend_gradient(gradient),
+                    full_mixer_hessian=method.if_model.to_backend_hessian(hessian),
+                    nelec=reference.nelec, nlcgrids=nlcgrids,
+                )
+        data = self._nonlocal_data(
+            ni, mol, grids, nlcgrids, dm0, spin=spin, max_memory=max_memory)
+        if "raw_k" not in data:
+            data["raw_k"] = np.asarray(method.get_k(mol, dm0, hermi=1))
+        if "vv10_vmat" not in data:
+            data["vv10_vmat"] = _contract_vv10_potential(
+                ni, mol, nlcgrids, data["vv10_vxc"], max_memory=max_memory)
+        raw_k, vv10_vmat = data["raw_k"], data["vv10_vmat"]
+        self._remember_nonlocal(
+            self._intermediate_key(ni, mol, grids, nlcgrids, dm0, spin), data, max_memory)
         ni.last_response_features = np.asarray(
             features, dtype=np.float64
         ).reshape(1, -1)
         ni.last_feature_derivative = np.asarray(
-            result.gradient, dtype=np.float64
+            gradient, dtype=np.float64
         ).reshape(1, -1)
         ni.last_feature_hessian = np.asarray(
-            result.hessian, dtype=np.float64
+            hessian, dtype=np.float64
         )
         ni.last_feature_labels = tuple(
             method.if_model.feature_labels
         )
+        vv10_response = None
+        if self._cache_vv10_response:
+            from .._vv10_response import VV10Response
+            vv10_response = VV10Response(
+                ni, mol, nlcgrids, dm0, max_memory, native=self._native_vv10)
+            self._last_vv10_response_stats = dict(vv10_response.stats)
         return {
             "dm0": np.array(dm0, dtype=np.float64, copy=True),
+            "primary_identity": (ni._mol_identity(mol), ni._grid_identity(grids),
+                                 ni._evaluator_identity()),
+            "vv10_response": vv10_response,
+            "semilocal_response": {},
             "features": np.asarray(features, dtype=np.float64),
-            "gradient": np.asarray(result.gradient, dtype=np.float64),
-            "hessian": np.asarray(result.hessian, dtype=np.float64),
+            "gradient": self._potential_coefficients(method.if_model, gradient),
+            "hessian": method.if_model.to_backend_hessian(hessian),
             "raw_k": raw_k,
             "vv10_vmat": vv10_vmat,
             "mo_coeff": mo_coeff,
@@ -1241,8 +1307,21 @@ class ML26FeatureEvaluator:
     ):
         ni = method._numint
         mol = method.mol
+        if cache["primary_identity"] != (
+            ni._mol_identity(mol), ni._grid_identity(grids), ni._evaluator_identity()
+        ):
+            raise RuntimeError("ML26 response reference changed; generate a new response closure")
         gradient = cache["gradient"]
         dm0 = cache["dm0"]
+        response_spin = 1 if spin or singlet is False else 0
+        semilocal_cache = None
+        if self._cache_semilocal_response:
+            from .._semilocal_response import SemilocalResponse
+            if response_spin not in cache["semilocal_response"]:
+                cache["semilocal_response"][response_spin] = SemilocalResponse(
+                    self._semilocal, self._semilocal_coefficients(gradient),
+                    response_spin, len(grids.weights), max_memory)
+            semilocal_cache = cache["semilocal_response"][response_spin]
         if spin == 0:
             trial_dms = np.asarray(dms, dtype=np.float64)
             single = trial_dms.ndim == 2
@@ -1263,6 +1342,7 @@ class ML26FeatureEvaluator:
                     coefficients=gradient,
                     hermi=hermi,
                     max_memory=max_memory,
+                    semilocal_cache=semilocal_cache,
                 )
                 direct = direct[0]
                 total_trials = np.zeros_like(trial_dms)
@@ -1279,22 +1359,16 @@ class ML26FeatureEvaluator:
                     coefficients=gradient,
                     hermi=hermi,
                     max_memory=max_memory,
+                    semilocal_cache=semilocal_cache,
                 )
                 total_trials = trial_dms
             if singlet is not False:
-                vv10_direct = _vv10_response(
-                    mol,
-                    nlcgrids,
-                    dm0,
-                    total_trials,
-                    mo_coeff=cache["mo_coeff"],
-                    mo_occ=cache["mo_occ"],
-                    max_memory=max_memory,
-                )
+                vv10_direct = self._apply_vv10_response(
+                    cache, mol, nlcgrids, dm0, total_trials, max_memory)
                 if vv10_direct.ndim == 2:
                     vv10_direct = vv10_direct[None]
-                direct += gradient[77] * vv10_direct
-                dfeatures[:, 77] = np.einsum(
+                direct += gradient[_VV10_SLOT] * vv10_direct
+                dfeatures[:, _VV10_SLOT] = np.einsum(
                     "ij,tji->t",
                     cache["vv10_vmat"],
                     total_trials,
@@ -1305,9 +1379,9 @@ class ML26FeatureEvaluator:
                     method.get_k(mol, dm1, hermi=hermi),
                     dtype=np.float64,
                 )
-                direct[index] -= 0.5 * gradient[78] * k1
+                direct[index] -= 0.5 * gradient[_HF_SLOT] * k1
                 if singlet is not False:
-                    dfeatures[index, 78] = -0.5 * np.einsum(
+                    dfeatures[index, _HF_SLOT] = -0.5 * np.einsum(
                         "ij,ji->", cache["raw_k"], dm1, optimize=True
                     )
         else:
@@ -1327,21 +1401,15 @@ class ML26FeatureEvaluator:
                 coefficients=gradient,
                 hermi=hermi,
                 max_memory=max_memory,
+                semilocal_cache=semilocal_cache,
             )
             total_trials = trial_dms[0] + trial_dms[1]
-            vv10_direct = _vv10_response(
-                mol,
-                nlcgrids,
-                dm0,
-                total_trials,
-                mo_coeff=cache["mo_coeff"],
-                mo_occ=cache["mo_occ"],
-                max_memory=max_memory,
-            )
+            vv10_direct = self._apply_vv10_response(
+                cache, mol, nlcgrids, dm0, total_trials, max_memory)
             if vv10_direct.ndim == 2:
                 vv10_direct = vv10_direct[None]
-            direct += gradient[77] * vv10_direct[None]
-            dfeatures[:, 77] = np.einsum(
+            direct += gradient[_VV10_SLOT] * vv10_direct[None]
+            dfeatures[:, _VV10_SLOT] = np.einsum(
                 "ij,tji->t",
                 cache["vv10_vmat"],
                 total_trials,
@@ -1354,8 +1422,8 @@ class ML26FeatureEvaluator:
                     ),
                     dtype=np.float64,
                 )
-                direct[:, index] -= gradient[78] * k1
-                dfeatures[index, 78] = -sum(
+                direct[:, index] -= gradient[_HF_SLOT] * k1
+                dfeatures[index, _HF_SLOT] = -sum(
                     np.einsum(
                         "ij,ji->",
                         cache["raw_k"][spin_index],
@@ -1366,901 +1434,312 @@ class ML26FeatureEvaluator:
                 )
 
         outer_coefficients = dfeatures @ cache["hessian"].T
-        ntrial = dfeatures.shape[0]
-        for index in range(ntrial):
-            fixed_model = _FixedGradientModel(
-                outer_coefficients[index]
-            )
-            if spin == 0 and singlet is False:
-                raw_k = np.asarray(
-                    (0.5 * cache["raw_k"], 0.5 * cache["raw_k"])
-                )
-                _, _, _, _, outer = self.evaluate_scf(
-                    ni,
-                    mol,
-                    grids,
-                    response_dm0,
-                    spin=1,
-                    raw_k=raw_k,
-                    model=fixed_model,
-                    context=build_context(
-                        mol, spin_polarized=True, grids=grids
-                    ),
-                    nlcgrids=nlcgrids,
-                    max_memory=max_memory,
-                    hermi=1,
-                )
-                direct[index] += outer[0]
-            else:
-                _, _, _, _, outer = self.evaluate_scf(
-                    ni,
-                    mol,
-                    grids,
-                    response_dm0,
-                    spin=spin,
-                    raw_k=cache["raw_k"],
-                    model=fixed_model,
-                    context=build_context(
-                        mol,
-                        spin_polarized=bool(spin),
-                        grids=grids,
-                    ),
-                    nlcgrids=nlcgrids,
-                    max_memory=max_memory,
-                    hermi=1,
-                )
-                if spin == 0:
-                    direct[index] += outer
-                else:
-                    direct[:, index] += outer
+        if spin == 0 and singlet is False:
+            raw_k = np.asarray((0.5 * cache["raw_k"], 0.5 * cache["raw_k"]))
+            outer = self.contract_vmat_batch(
+                ni, mol, grids, response_dm0, outer_coefficients,
+                spin=1, max_memory=max_memory, raw_k=raw_k, vv10_vmat=cache["vv10_vmat"],
+                semilocal_cache=semilocal_cache)
+            direct += outer[0]
+        else:
+            direct += self.contract_vmat_batch(
+                ni, mol, grids, response_dm0, outer_coefficients,
+                spin=spin, max_memory=max_memory, raw_k=cache["raw_k"],
+                vv10_vmat=cache["vv10_vmat"], semilocal_cache=semilocal_cache)
         ni.last_response_dfeatures = np.asarray(
-            dfeatures, dtype=np.float64
+            method.if_model.select_features(dfeatures), dtype=np.float64
         )
         if spin == 0:
             return direct[0] if single else direct
         return direct[:, 0] if single else direct
 
-    def gradient_veff(
-        self,
-        ks_grad,
-        mol,
-        dm,
-        *,
-        grids,
-        nlcgrids,
-        spin: int,
-        max_memory,
+    def _intermediate_key(self, ni, mol, grids, nlcgrids, dm, spin):
+        return (ni._mol_identity(mol), ni._grid_identity(grids),
+                ni._grid_identity(nlcgrids), ni._evaluator_identity(),
+                ni._array_identity(dm), spin)
+
+    @staticmethod
+    def _exchange_feature(dm, raw_k, spin):
+        factor = -0.5 if spin else -0.25
+        return float(factor * np.einsum("...ij,...ji->...", dm, raw_k).real.sum())
+
+    def _remember_nonlocal(self, key, data, max_memory):
+        size = sum(value.nbytes for value in data.values() if isinstance(value, np.ndarray))
+        self._nonlocal_cache = (key, data) if size <= max(0.0, max_memory) * 1e6 * 0.25 else None
+
+    def _nonlocal_data(self, ni, mol, grids, nlcgrids, dm, *, spin, max_memory, raw_k=None, key=None):
+        if key is None:
+            key = self._intermediate_key(ni, mol, grids, nlcgrids, dm, spin)
+        cached = getattr(self, "_nonlocal_cache", None)
+        if cached is not None and cached[0] == key:
+            data = dict(cached[1])
+            data["_timing"] = (0.0, 0.0)
+        else:
+            total = np.asarray(dm) if spin == 0 else np.asarray(dm[0]) + np.asarray(dm[1])
+            start = time.perf_counter()
+            rho = _collect_total_gga_density(
+                ni, mol, nlcgrids, total, hermi=1, max_memory=max_memory)
+            density_time = time.perf_counter() - start
+            start = time.perf_counter()
+            energy, vxc = self._evaluate_vv10(rho, nlcgrids.coords, nlcgrids.weights,
+                                              deriv=True, max_memory=max_memory)
+            data = {"vv10_energy": energy, "vv10_vxc": vxc,
+                    "_timing": (density_time, time.perf_counter() - start)}
+        if raw_k is not None:
+            data["raw_k"] = np.array(raw_k, copy=True)
+        self._remember_nonlocal(key, data, max_memory)
+        return data
+
+    def _primary_vmat(
+        self, ni, mol, grids, dm, coefficients, *, spin, max_memory,
+        hermi=1, vv10_vxc=None, workspace=None, replay=None, semilocal_cache=None,
     ):
-        """Return the private ML26 static-grid gradient potential."""
-        from pyscf.grad import rks as pyscf_grad_rks
+        """Contract primary-grid derivatives for one or more coefficient vectors."""
+        from ..streaming import IFStreamingNumInt
 
-        mf = ks_grad.base
-        ni = mf._numint
-        reference = None
-        if (
-            grids is mf.grids
-            and nlcgrids is getattr(mf, "nlcgrids", grids)
-        ):
-            reference = ni._matching_reference_state(
-                mol, grids, dm, spin=spin
-            )
-        if reference is None:
-            features, _ = ni.integrate_features(
-                mol,
-                grids,
-                dm,
-                spin=spin,
-                max_memory=max_memory,
-                method=mf,
-                nlcgrids=nlcgrids,
-            )
-            context = build_context(
-                mol, spin_polarized=bool(spin), grids=grids
-            )
-            coefficients = np.asarray(
-                mf.if_model.evaluate(
-                    features,
-                    order=1,
-                    need_energy=False,
-                    context=context,
-                ).gradient,
-                dtype=np.float64,
-            ).reshape(-1)
-        else:
-            coefficients = np.asarray(
-                reference.mixer_gradient, dtype=np.float64
-            ).reshape(-1)
-        semilocal_coefficients = self._semilocal_coefficients(
-            coefficients
-        )
-
-        if nlcgrids is None:
-            nlcgrids = grids
-        fused_nlc = self._uses_fused_nlc_grid(grids, nlcgrids)
-        if spin == 0:
-            dm_total = np.asarray(dm, dtype=np.float64)
-        else:
-            dma, dmb = numint._format_uks_dm(dm)
-            spin_dms = np.asarray((dma, dmb), dtype=np.float64)
-            dm_total = spin_dms[0] + spin_dms[1]
-        vv10_rho = _collect_total_gga_density(
-            ni,
-            mol,
-            nlcgrids,
-            dm_total,
-            hermi=1,
-            max_memory=max_memory,
-        )
-        _, vv10_vxc = _vv10_energy_and_potential(
-            vv10_rho,
-            np.asarray(nlcgrids.coords),
-            np.asarray(nlcgrids.weights),
-        )
-
-        stretched_molecules = self._stretched_data(mol, ni.cutoff)[0]
-        nao = mol.nao_nr()
-        ao_loc = mol.ao_loc_nr()
-        if spin == 0:
-            vxc = np.zeros((3, nao, nao), dtype=np.float64)
-            make_rho = ni._gen_rho_evaluator(
-                mol, dm_total, 1, False, grids
-            )[0]
-        else:
-            vxc = np.zeros((2, 3, nao, nao), dtype=np.float64)
-            make_rhoa = ni._gen_rho_evaluator(
-                mol, spin_dms[0], 1, False, grids
-            )[0]
-            make_rhob = ni._gen_rho_evaluator(
-                mol, spin_dms[1], 1, False, grids
-            )[0]
-
-        spin_rho = None
-        eta = None
-        r35_rho = None
-        semilocal_wv = None
-        weighted_vvars = None
-        grid_offset = 0
-        for ao, mask, weight, coords in ni.block_loop(
-            mol, grids, nao, 2, max_memory=max_memory
-        ):
-            ngrid = weight.size
-            stop = grid_offset + ngrid
-            if spin_rho is None or spin_rho.shape != (2, 5, ngrid):
-                spin_rho = np.empty((2, 5, ngrid), dtype=np.float64)
-                eta = np.empty((2, ngrid), dtype=np.float64)
-                r35_rho = None
-            if spin == 0:
-                rho_total = make_rho(0, ao[:10], mask, "MGGA")
-                semilocal_wv = (
-                    self._semilocal.eval_weighted_first_derivatives(
-                        rho_total,
-                        weight,
-                        semilocal_coefficients,
-                        spin=0,
-                        out=(
-                            semilocal_wv
-                            if semilocal_wv is not None
-                            and semilocal_wv.shape == (5, ngrid)
-                            else None
-                        ),
-                    )
-                )
-                weighted_vvars = np.array(
-                    semilocal_wv, dtype=np.float64, copy=True
-                )
-                np.multiply(rho_total, 0.5, out=spin_rho[0])
-                spin_rho[1] = spin_rho[0]
-                ao_dm_total = _r35_ao_dm(
-                    mol, ao[0], dm_total, mask, ao_loc
-                )
-            else:
-                rho_a = make_rhoa(0, ao[:10], mask, "MGGA")
-                rho_b = make_rhob(0, ao[:10], mask, "MGGA")
-                semilocal_wv = (
-                    self._semilocal.eval_weighted_first_derivatives(
-                        (rho_a, rho_b),
-                        weight,
-                        semilocal_coefficients,
-                        spin=1,
-                        out=(
-                            semilocal_wv
-                            if semilocal_wv is not None
-                            and semilocal_wv.shape == (2, 5, ngrid)
-                            else None
-                        ),
-                    )
-                )
-                weighted_vvars = np.array(
-                    semilocal_wv, dtype=np.float64, copy=True
-                )
-                spin_rho[0] = rho_a
-                spin_rho[1] = rho_b
-                ao_dm_a = _r35_ao_dm(
-                    mol, ao[0], spin_dms[0], mask, ao_loc
-                )
-                ao_dm_b = _r35_ao_dm(
-                    mol, ao[0], spin_dms[1], mask, ao_loc
-                )
-
-            if fused_nlc:
-                vv_weighted = (
-                    coefficients[77]
-                    * vv10_vxc[:, grid_offset:stop]
-                    * weight
-                )
-                if spin == 0:
-                    weighted_vvars[:4] += vv_weighted
+        coefficients = np.asarray(coefficients, dtype=np.float64).reshape(-1, 79)
+        ncoeff = len(coefficients)
+        stream = IFStreamingNumInt(ni, mol, grids, spin, max_memory=max_memory,
+                                   workspace=workspace, response_cache=semilocal_cache)
+        replay = {} if replay is None else replay
+        nbins, pair_mask = stream._sparse_contract_setup()
+        nao, ao_loc = stream.nao, stream.ao_loc
+        if workspace is None:
+            stream.max_memory = _primary_block_memory(
+                stream.max_memory, nao, spin + 1, ncoeff)
+        stretched, stretched_masks = self._stretched_data(mol, ni.cutoff)
+        dms = (dm,) if spin == 0 else numint._format_uks_dm(dm)
+        nspin = len(dms)
+        makers = stream._makers(dms, hermi)
+        vmat = np.zeros((ncoeff, nspin, nao, nao))
+        vtau = np.zeros_like(vmat)
+        nelec = np.zeros(nspin)
+        semilocal_indices = self._local_to_model
+        offset = 0
+        aow = None
+        for ao, mask, weight, coords in stream._blocks():
+            rho = np.asarray(stream._rho(makers, ao, mask))
+            for s in range(nspin):
+                nelec[s] += np.dot(weight, rho[s, 0])
+            backend_rho = rho[0] if spin == 0 else rho
+            spin_rho = np.repeat(rho * 0.5, 2, axis=0) if spin == 0 else rho
+            ao_dm = (None if "eta" in replay else
+                     [stream._call("r35_projection", _r35_ao_dm, mol, ao[0], d, mask,
+                                   ao_loc, points=len(weight)) for d in dms])
+            chunk_size = stream._trial_chunk_size(len(weight), nspin * 5, ncoeff)
+            stop = offset + len(weight)
+            for start in range(0, ncoeff, chunk_size):
+                end = min(start + chunk_size, ncoeff)
+                chunk = coefficients[start:end]
+                semi_coeff = chunk[:, semilocal_indices]
+                wv = (None if semilocal_cache is None else
+                      semilocal_cache.first_derivatives(offset, backend_rho, semi_coeff))
+                if wv is not None:
+                    wv = wv.reshape(end-start, nspin, 5, -1)
+                elif end - start == 1:
+                    wv = stream._call("feature_derivatives", self._semilocal.eval_weighted_first_derivatives,
+                        backend_rho, weight, semi_coeff[0], spin=spin,
+                        points=len(weight)).reshape(1, nspin, 5, -1)
                 else:
-                    weighted_vvars[:, :4] += vv_weighted[None]
+                    wv = self._semilocal.eval_weighted_first_derivatives_batch(
+                        backend_rho, weight, semi_coeff, spin=spin).reshape(end-start, nspin, 5, -1)
+                if vv10_vxc is not None:
+                    wv[:, :, :4] += (chunk[:, _VV10_SLOT, None, None, None] *
+                                     vv10_vxc[None, None, :, offset:stop] * weight)
+                eta = np.empty((2, len(weight)))
+                r35_rho = _r35_rho(spin_rho, eta)
+                prepared_r35 = (stream._call("r35_prepare", self._prepare_r35,
+                    r35_rho, deriv=True, points=len(weight))
+                    if self._native_r35 and "dlocal" not in replay else None)
+                # With eta replay we can use the space normally needed by
+                # ao_dm for one weighted stretched-AO sum per spin. Allow for
+                # the four primary AOs, two stretched AOs and scaling scratch.
+                # Screened beta pairs need their individual masks.
+                stretched_sum = None
+                if (mask is None and ncoeff == 1 and "eta" in replay
+                        and (7 + nspin) * ao[0].nbytes <= max_memory * 1e6):
+                    try:
+                        stretched_sum = np.zeros((nspin, nao, len(weight))).transpose(0, 2, 1)
+                    except MemoryError:
+                        pass  # Use the per-beta contractions below.
+                for b, (beta, smol, smask) in enumerate(zip(_BETAS, stretched, stretched_masks)):
+                    mixed_mask = _mixed_ao_screen(smol, coords, mask, grids.cutoff)
+                    sao = (workspace.stretched_ao(b, smol, coords, mixed_mask) if workspace is not None else
+                           ni.eval_ao(smol, coords, deriv=0, non0tab=mixed_mask, cutoff=grids.cutoff))
+                    if "eta" in replay:
+                        eta[:] = replay["eta"][b, :, offset:stop]
+                        workspace.add("r35_eta_replayed_points", len(weight))
+                    elif spin == 0:
+                        eta[0] = 0.5 * _eta35_from_ao_dm(sao, ao_dm[0])
+                        eta[1] = eta[0]
+                    else:
+                        eta[0] = _eta35_from_ao_dm(sao, ao_dm[0])
+                        eta[1] = _eta35_from_ao_dm(sao, ao_dm[1])
+                    r35_rho[:, 6] = eta
+                    if "dlocal" in replay:
+                        dlocal = replay["dlocal"][b, :, :, offset:stop]
+                        db05 = replay["db05"][b, :, :, offset:stop]
+                        workspace.add("r35_derivatives_replayed_points", len(weight))
+                    else:
+                        _, _, dlocal, db05 = stream._call("r35_derivatives",
+                            self._evaluate_r35, r35_rho, beta, prepared=prepared_r35, points=len(weight))
+                    contraction_start = time.perf_counter()
+                    for j, index in enumerate(range(start, end)):
+                        derivative = chunk[j, _R35_SLOTS[b, 0]] * dlocal + chunk[j, _R35_SLOTS[b, 1]] * db05
+                        if spin == 0 and derivative.shape[0] == 2:
+                            derivative = 0.5 * (derivative[0] + derivative[1])[None]
+                        wv[j] += weight * derivative[:, :5]
+                        for s in range(nspin):
+                            eta_weight = 0.5 * weight * derivative[s, 5]
+                            if stretched_sum is not None:
+                                aow = numint._scale_ao(sao, eta_weight, out=aow)
+                                stretched_sum[s] += aow
+                                continue
+                            # Scaling and contraction must use the same union:
+                            # sparse scaling leaves skipped output columns undefined.
+                            aow = numint._scale_ao_sparse(
+                                ao[0], eta_weight, mixed_mask, ao_loc, out=aow)
+                            _dot_ao_ao_sparse(
+                                sao, aow, None, nbins, mixed_mask, smask, ao_loc, hermi=0, out=vmat[index, s])
+                    stream._contraction_time(contraction_start)
+                contraction_start = time.perf_counter()
+                for j, index in enumerate(range(start, end)):
+                    wv[j, :, 0] *= 0.5
+                    wv[j, :, 4] *= 0.5
+                    for s in range(nspin):
+                        aow = numint._scale_ao_sparse(ao[:4], wv[j, s, :4], mask, ao_loc, out=aow)
+                        if stretched_sum is not None:
+                            # The final Hermitian sum supplies both orientations.
+                            aow += stretched_sum[s]
+                        _dot_ao_ao_sparse(
+                            ao[0], aow, None, nbins, mask, pair_mask, ao_loc, hermi=0, out=vmat[index, s])
+                        _tau_dot_sparse(
+                            ao, ao, wv[j, s, 4], nbins, mask, pair_mask, ao_loc, out=vtau[index, s])
+                stream._contraction_time(contraction_start)
+                del stretched_sum
+            offset = stop
+        vmat = lib.hermi_sum(vmat.reshape(-1, nao, nao), axes=(0, 2, 1)).reshape(vmat.shape) + vtau
+        return (float(nelec[0]) if spin == 0 else nelec,
+                vmat[:, 0] if spin == 0 else np.moveaxis(vmat, 1, 0))
 
-            eta.fill(0.0)
-            r35_rho = _r35_rho(spin_rho, eta, out=r35_rho)
-            for beta_index, (beta, stretched_mol) in enumerate(
-                zip(_BETAS, stretched_molecules)
-            ):
-                stretched_ao = ni.eval_ao(
-                    stretched_mol,
-                    coords,
-                    deriv=1,
-                    non0tab=mask,
-                    cutoff=grids.cutoff,
-                )
-                if spin == 0:
-                    eta_total = _eta35_from_ao_dm(
-                        stretched_ao[0], ao_dm_total
-                    )
-                    np.multiply(eta_total, 0.5, out=eta[0])
-                    eta[1] = eta[0]
-                else:
-                    eta[0] = _eta35_from_ao_dm(
-                        stretched_ao[0], ao_dm_a
-                    )
-                    eta[1] = _eta35_from_ao_dm(
-                        stretched_ao[0], ao_dm_b
-                    )
-                r35_rho[:, 6] = eta
-                _, _, dlocal, db05 = _r35_values_and_derivatives(
-                    r35_rho, beta
-                )
-                derivative = (
-                    coefficients[66 + 2 * beta_index] * dlocal
-                    + coefficients[67 + 2 * beta_index] * db05
-                )
-                if spin == 0:
-                    derivative = 0.5 * (
-                        derivative[0] + derivative[1]
-                    )
-                    weighted_vvars += weight[None] * derivative[:5]
-                    eta_weight = 0.5 * weight * derivative[5]
-                    original_weighted = numint._scale_ao(
-                        ao[0], eta_weight
-                    )
-                    pyscf_grad_rks._d1_dot_(
-                        vxc,
-                        stretched_mol,
-                        stretched_ao[1:4],
-                        original_weighted,
-                        mask,
-                        ao_loc,
-                        True,
-                    )
-                    stretched_weighted = numint._scale_ao(
-                        stretched_ao[0], eta_weight
-                    )
-                    pyscf_grad_rks._d1_dot_(
-                        vxc,
-                        mol,
-                        ao[1:4],
-                        stretched_weighted,
-                        mask,
-                        ao_loc,
-                        True,
-                    )
-                else:
-                    weighted_vvars += (
-                        weight[None, None] * derivative[:, :5]
-                    )
-                    for spin_index in range(2):
-                        eta_weight = (
-                            0.5
-                            * weight
-                            * derivative[spin_index, 5]
-                        )
-                        original_weighted = numint._scale_ao(
-                            ao[0], eta_weight
-                        )
-                        pyscf_grad_rks._d1_dot_(
-                            vxc[spin_index],
-                            stretched_mol,
-                            stretched_ao[1:4],
-                            original_weighted,
-                            mask,
-                            ao_loc,
-                            True,
-                        )
-                        stretched_weighted = numint._scale_ao(
-                            stretched_ao[0], eta_weight
-                        )
-                        pyscf_grad_rks._d1_dot_(
-                            vxc[spin_index],
-                            mol,
-                            ao[1:4],
-                            stretched_weighted,
-                            mask,
-                            ao_loc,
-                            True,
-                        )
-
-            if spin == 0:
-                weighted_vvars[0] *= 0.5
-                weighted_vvars[4] *= 0.5
-                pyscf_grad_rks._gga_grad_sum_(
-                    vxc, mol, ao, weighted_vvars, mask, ao_loc
-                )
-                pyscf_grad_rks._tau_grad_dot_(
-                    vxc,
-                    mol,
-                    ao,
-                    weighted_vvars[4],
-                    mask,
-                    ao_loc,
-                    True,
-                )
-            else:
-                weighted_vvars[:, 0] *= 0.5
-                weighted_vvars[:, 4] *= 0.5
-                for spin_index in range(2):
-                    weighted = weighted_vvars[spin_index]
-                    pyscf_grad_rks._gga_grad_sum_(
-                        vxc[spin_index],
-                        mol,
-                        ao,
-                        weighted,
-                        mask,
-                        ao_loc,
-                    )
-                    pyscf_grad_rks._tau_grad_dot_(
-                        vxc[spin_index],
-                        mol,
-                        ao,
-                        weighted[4],
-                        mask,
-                        ao_loc,
-                        True,
-                    )
-            grid_offset = stop
-        vxc *= -1.0
-
-        if not fused_nlc:
-            vnlc = np.zeros((3, nao, nao), dtype=np.float64)
-            offset = 0
-            for ao, mask, weight, _ in ni.block_loop(
-                mol, nlcgrids, nao, 2, max_memory=max_memory
-            ):
-                stop = offset + weight.size
-                weighted = np.zeros(
-                    (5, weight.size), dtype=np.float64
-                )
-                weighted[:4] = (
-                    coefficients[77]
-                    * vv10_vxc[:, offset:stop]
-                    * weight
-                )
-                weighted[0] *= 0.5
-                pyscf_grad_rks._gga_grad_sum_(
-                    vnlc, mol, ao, weighted, mask, ao_loc
-                )
-                offset = stop
-            vnlc *= -1.0
-            if spin == 0:
-                vxc += vnlc
-            else:
-                vxc += vnlc[None]
-
+    def contract_vmat_batch(
+        self, ni, mol, grids, dm, coefficients, *, spin, max_memory, raw_k, vv10_vmat,
+        semilocal_cache=None,
+    ):
+        coefficients = np.asarray(coefficients, dtype=np.float64).reshape(-1, 79)
+        _, vmat = self._primary_vmat(
+            ni, mol, grids, dm, coefficients, spin=spin, max_memory=max_memory,
+            semilocal_cache=semilocal_cache)
         if spin == 0:
-            vj, vk = ks_grad.get_jk(mol, dm_total)
-            vxc += vj - 0.5 * coefficients[78] * vk
+            vmat += coefficients[:, _VV10_SLOT, None, None] * vv10_vmat
+            vmat -= 0.5 * coefficients[:, _HF_SLOT, None, None] * raw_k
         else:
-            vj, vk = ks_grad.get_jk(mol, spin_dms)
-            vxc += vj[0] + vj[1] - coefficients[78] * vk
-        return lib.tag_array(vxc, exc1_grid=None)
+            vmat += coefficients[None, :, _VV10_SLOT, None, None] * vv10_vmat
+            vmat -= coefficients[None, :, _HF_SLOT, None, None] * raw_k[:, None]
+        return vmat
+
+    @staticmethod
+    def _potential_coefficients(model, gradient):
+        # The composite evaluator already differentiates the full HF feature.
+        # Fixed exchange adds a linear term with zero mixer curvature.
+        coefficients = model.to_backend_gradient(gradient).copy()
+        coefficients[_HF_SLOT] += model.hf_coeff
+        return coefficients
 
     def evaluate_scf(
-        self,
-        ni,
-        mol,
-        grids,
-        dm,
-        *,
-        spin: int,
-        raw_k,
-        model,
-        context,
-        nlcgrids=None,
-        max_memory=2000,
-        xctype="MGGA",
-        hermi=1,
+        self, ni, mol, grids, dm, *, spin, raw_k, model, context,
+        nlcgrids=None, max_memory=2000, xctype="MGGA", hermi=1,
         jk_time=0.0,
     ):
-        """Evaluate the private ML26 SCF feature-chain potential."""
+        """Evaluate energy and potential with exact current-density coefficients."""
         if spin not in (0, 1):
             raise ValueError(f"Unsupported spin {spin}")
-        if nlcgrids is None:
-            nlcgrids = grids
+        nlcgrids = grids if nlcgrids is None else nlcgrids
         fused_nlc = self._uses_fused_nlc_grid(grids, nlcgrids)
-        stretched_molecules, stretched_pair_masks = self._stretched_data(
-            mol, ni.cutoff
-        )
-        nao = mol.nao_nr()
-        ao_loc = mol.ao_loc_nr()
-        semilocal_features = np.zeros(
-            self._semilocal.nfeatures, dtype=np.float64
-        )
-        semilocal_block = np.empty_like(semilocal_features)
-        r35_features = np.zeros(2 * len(_BETAS), dtype=np.float64)
-        vv10_rho = (
-            np.empty((4, len(grids.weights)), dtype=np.float64)
-            if fused_nlc
-            else None
-        )
-
-        if spin == 0:
-            dm_total = np.asarray(dm, dtype=np.float64)
-            make_rho = ni._gen_rho_evaluator(
-                mol, dm_total, hermi, False, grids
-            )[0]
-            nelec = 0.0
+        reference = ni._matching_reference_state(mol, grids, dm, spin=spin, nlcgrids=nlcgrids)
+        key = self._intermediate_key(ni, mol, grids, nlcgrids, dm, spin)
+        cached = getattr(self, "_nonlocal_cache", None)
+        reused_nlc = cached is not None and cached[0] == key
+        start = time.perf_counter()
+        # A new density uses the value-only integrator's private SCF option to
+        # obtain VV10 derivatives and reuse raw K without a second evaluation.
+        fresh_density = reference is None
+        from .._quadrature import QuadratureWorkspace
+        dms = (dm,) if spin == 0 else numint._format_uks_dm(dm)
+        workspace = QuadratureWorkspace(
+            ni, mol, grids, dms, hermi=hermi, max_memory=max_memory,
+            cache=fresh_density and getattr(ni, "_if_quadrature_cache", "auto") == "auto")
+        replay = {}
+        level = getattr(ni, "_if_quadrature_level", "derivatives")
+        if workspace._rho is not None:
+            replay_spin = 1 if spin == 0 and self._compact_spin_replay else 2
+            replay.update(workspace.allocate_tier({"eta": (len(_BETAS), replay_spin, len(grids.weights))}))
+            if "eta" in replay and level in ("derivatives", "ao"):
+                shape = (len(_BETAS), replay_spin, 6, len(grids.weights))
+                replay.update(workspace.allocate_tier({"dlocal": shape, "db05": shape}))
+                if "dlocal" in replay:
+                    workspace.stats["cache_tier"] = "local_derivatives"
+            if level == "ao":
+                workspace.enable_ao(len(_BETAS))
+        max_memory = workspace.max_memory
+        if fresh_density:
+            nlc_data = {}
+            nelec, features = self.integrate_features(
+                ni, mol, grids, dm, spin=spin, max_memory=max_memory,
+                nlcgrids=nlcgrids, _scf_raw_k=raw_k, _scf_data=nlc_data,
+                _scf_workspace=workspace, _scf_replay=replay)
         else:
-            dma, dmb = numint._format_uks_dm(dm)
-            spin_dms = (
-                np.asarray(dma, dtype=np.float64),
-                np.asarray(dmb, dtype=np.float64),
-            )
-            dm_total = spin_dms[0] + spin_dms[1]
-            make_rhoa = ni._gen_rho_evaluator(
-                mol, spin_dms[0], hermi, False, grids
-            )[0]
-            make_rhob = ni._gen_rho_evaluator(
-                mol, spin_dms[1], hermi, False, grids
-            )[0]
-            nelec = np.zeros(2, dtype=np.float64)
-
-        primary_feature_start = time.perf_counter()
-        spin_rho = None
-        eta = None
-        r35_rho = None
-        grid_offset = 0
-        for ao, mask, weight, coords in ni.block_loop(
-            mol, grids, nao, 1, max_memory=max_memory
-        ):
-            ngrid = weight.size
-            if spin_rho is None or spin_rho.shape != (2, 5, ngrid):
-                spin_rho = np.empty((2, 5, ngrid), dtype=np.float64)
-                eta = np.empty((2, ngrid), dtype=np.float64)
-                r35_rho = None
-            if spin == 0:
-                rho_total = make_rho(0, ao, mask, xctype)
-                nelec += np.dot(weight, rho_total[0])
-                semilocal_features += self._semilocal.eval_integral_features(
-                    rho_total, weight, spin=0, out=semilocal_block
-                )
-                np.multiply(rho_total, 0.5, out=spin_rho[0])
-                spin_rho[1] = spin_rho[0]
-                ao_dm_total = _r35_ao_dm(
-                    mol, ao[0], dm_total, mask, ao_loc
-                )
-            else:
-                rho_a = make_rhoa(0, ao, mask, xctype)
-                rho_b = make_rhob(0, ao, mask, xctype)
-                nelec[0] += np.dot(weight, rho_a[0])
-                nelec[1] += np.dot(weight, rho_b[0])
-                semilocal_features += self._semilocal.eval_integral_features(
-                    (rho_a, rho_b), weight, spin=1, out=semilocal_block
-                )
-                spin_rho[0] = rho_a
-                spin_rho[1] = rho_b
-                ao_dm_a = _r35_ao_dm(
-                    mol, ao[0], spin_dms[0], mask, ao_loc
-                )
-                ao_dm_b = _r35_ao_dm(
-                    mol, ao[0], spin_dms[1], mask, ao_loc
-                )
-            stop = grid_offset + ngrid
-            if fused_nlc:
-                if spin == 0:
-                    vv10_rho[:, grid_offset:stop] = rho_total[:4]
-                else:
-                    vv10_rho[:, grid_offset:stop] = (
-                        rho_a[:4] + rho_b[:4]
-                    )
-            eta.fill(0.0)
-            r35_rho = _r35_rho(spin_rho, eta, out=r35_rho)
-            for beta_index, (beta, stretched_mol) in enumerate(
-                zip(_BETAS, stretched_molecules)
-            ):
-                stretched_ao = ni.eval_ao(
-                    stretched_mol,
-                    coords,
-                    deriv=0,
-                    non0tab=mask,
-                    cutoff=grids.cutoff,
-                )
-                if spin == 0:
-                    eta_total = _eta35_from_ao_dm(
-                        stretched_ao, ao_dm_total
-                    )
-                    np.multiply(eta_total, 0.5, out=eta[0])
-                    eta[1] = eta[0]
-                else:
-                    eta[0] = _eta35_from_ao_dm(stretched_ao, ao_dm_a)
-                    eta[1] = _eta35_from_ao_dm(stretched_ao, ao_dm_b)
-                r35_rho[:, 6] = eta
-                local_hybrid, b05 = _r35_values(
-                    r35_rho, beta
-                )
-                r35_features[2 * beta_index] += np.dot(
-                    weight, local_hybrid[0] + local_hybrid[1]
-                )
-                r35_features[2 * beta_index + 1] += np.dot(weight, b05)
-            grid_offset = stop
-        primary_feature_time = time.perf_counter() - primary_feature_start
-
-        nlc_density_time = 0.0
+            nlc_data = self._nonlocal_data(
+                ni, mol, grids, nlcgrids, dm, spin=spin, max_memory=max_memory, raw_k=raw_k, key=key)
+        feature_time = time.perf_counter() - start
+        density_time, vv10_time = nlc_data["_timing"]
+        if reference is not None:
+            features = reference.features
+        else:
+            features = model.select_features(features)
+        mix_start = time.perf_counter()
+        result = model.evaluate(features, order=1, need_energy=True, context=context)
+        mixer_time = time.perf_counter() - mix_start
+        coefficients = self._potential_coefficients(model, result.gradient)
+        potential_start = time.perf_counter()
+        nelec, vmat = self._primary_vmat(
+            ni, mol, grids, dm, coefficients, spin=spin, max_memory=max_memory,
+            hermi=hermi,
+            workspace=workspace, replay=replay,
+            vv10_vxc=nlc_data["vv10_vxc"] if fused_nlc else None)
+        vmat = vmat[0] if spin == 0 else vmat[:, 0]
+        primary_time = time.perf_counter() - potential_start
+        nlc_pass = 0
+        nlc_start = time.perf_counter()
         if not fused_nlc:
-            nlc_density_start = time.perf_counter()
-            vv10_rho = _collect_total_gga_density(
-                ni,
-                mol,
-                nlcgrids,
-                dm_total,
-                hermi=hermi,
-                max_memory=max_memory,
-            )
-            nlc_density_time = time.perf_counter() - nlc_density_start
-
-        vv10_start = time.perf_counter()
-        vv10_energy, vv10_vxc = _vv10_energy_and_potential(
-            vv10_rho,
-            np.asarray(nlcgrids.coords),
-            np.asarray(nlcgrids.weights),
-        )
-        vv10_time = time.perf_counter() - vv10_start
-        del vv10_rho
-
-        raw_k = np.asarray(raw_k, dtype=np.float64)
-        if spin == 0:
-            hf_exchange_energy = -0.25 * np.einsum(
-                "ij,ji->", dm_total, raw_k, optimize=True
-            )
-        else:
-            hf_exchange_energy = -0.5 * sum(
-                np.einsum(
-                    "ij,ji->", spin_dms[s], raw_k[s], optimize=True
-                )
-                for s in range(2)
-            )
-        backend_features = np.concatenate(
-            (
-                semilocal_features[:_ML25_NFEATURES],
-                r35_features,
-                semilocal_features[_ML25_NFEATURES:],
-                np.asarray((vv10_energy, hf_exchange_energy)),
-            )
-        )
-        features = np.asarray(
-            model.select_features(backend_features), dtype=np.float64
-        )
-
-        mixer_start = time.perf_counter()
-        mixer_result = model.evaluate(
-            features,
-            order=1,
-            need_energy=True,
-            context=context,
-        )
-        mixer_time = time.perf_counter() - mixer_start
-        coefficients = np.asarray(
-            mixer_result.gradient, dtype=np.float64
-        ).reshape(-1)
-        semilocal_coefficients = self._semilocal_coefficients(coefficients)
-
-        primary_potential_start = time.perf_counter()
-        cutoff = grids.cutoff * 1e2
-        nbins = numint.NBINS * 2 - int(
-            numint.NBINS * np.log(cutoff) / np.log(grids.cutoff)
-        )
-        pair_mask = mol.get_overlap_cond() < -np.log(ni.cutoff)
-        if spin == 0:
-            vmat = np.zeros((nao, nao), dtype=np.float64)
-            vtau = np.zeros_like(vmat)
-            make_rho = ni._gen_rho_evaluator(
-                mol, dm_total, hermi, False, grids
-            )[0]
-        else:
-            vmat = np.zeros((2, nao, nao), dtype=np.float64)
-            vtau = np.zeros_like(vmat)
-            make_rhoa = ni._gen_rho_evaluator(
-                mol, spin_dms[0], hermi, False, grids
-            )[0]
-            make_rhob = ni._gen_rho_evaluator(
-                mol, spin_dms[1], hermi, False, grids
-            )[0]
-
-        aow = None
-        semilocal_wv = None
-        weighted_vvars = None
-        grid_offset = 0
-        for ao, mask, weight, coords in ni.block_loop(
-            mol, grids, nao, 1, max_memory=max_memory
-        ):
-            stop = grid_offset + weight.size
-            ngrid = weight.size
-            if spin_rho is None or spin_rho.shape != (2, 5, ngrid):
-                spin_rho = np.empty((2, 5, ngrid), dtype=np.float64)
-                eta = np.empty((2, ngrid), dtype=np.float64)
-                r35_rho = None
-            if spin == 0:
-                rho_total = make_rho(0, ao, mask, xctype)
-                semilocal_wv = self._semilocal.eval_weighted_first_derivatives(
-                    rho_total,
-                    weight,
-                    semilocal_coefficients,
-                    spin=0,
-                    out=(
-                        semilocal_wv
-                        if semilocal_wv is not None
-                        and semilocal_wv.shape == (5, weight.size)
-                        else None
-                    ),
-                )
-                if (
-                    weighted_vvars is None
-                    or weighted_vvars.shape != semilocal_wv.shape
-                ):
-                    weighted_vvars = np.empty_like(semilocal_wv)
-                np.copyto(weighted_vvars, semilocal_wv)
-                if fused_nlc:
-                    weighted_vvars[:4] += (
-                        coefficients[77]
-                        * vv10_vxc[:, grid_offset:stop]
-                        * weight
-                    )
-                np.multiply(rho_total, 0.5, out=spin_rho[0])
-                spin_rho[1] = spin_rho[0]
-                ao_dm_total = _r35_ao_dm(
-                    mol, ao[0], dm_total, mask, ao_loc
-                )
-            else:
-                rho_a = make_rhoa(0, ao, mask, xctype)
-                rho_b = make_rhob(0, ao, mask, xctype)
-                semilocal_wv = self._semilocal.eval_weighted_first_derivatives(
-                    (rho_a, rho_b),
-                    weight,
-                    semilocal_coefficients,
-                    spin=1,
-                    out=(
-                        semilocal_wv
-                        if semilocal_wv is not None
-                        and semilocal_wv.shape == (2, 5, weight.size)
-                        else None
-                    ),
-                )
-                if (
-                    weighted_vvars is None
-                    or weighted_vvars.shape != semilocal_wv.shape
-                ):
-                    weighted_vvars = np.empty_like(semilocal_wv)
-                np.copyto(weighted_vvars, semilocal_wv)
-                if fused_nlc:
-                    weighted_vvars[:, :4] += (
-                        coefficients[77]
-                        * vv10_vxc[:, grid_offset:stop]
-                        * weight
-                    )[None, :, :]
-                spin_rho[0] = rho_a
-                spin_rho[1] = rho_b
-                ao_dm_a = _r35_ao_dm(
-                    mol, ao[0], spin_dms[0], mask, ao_loc
-                )
-                ao_dm_b = _r35_ao_dm(
-                    mol, ao[0], spin_dms[1], mask, ao_loc
-                )
-
-            eta.fill(0.0)
-            r35_rho = _r35_rho(spin_rho, eta, out=r35_rho)
-            for beta_index, (
-                beta,
-                stretched_mol,
-                stretched_pair_mask,
-            ) in enumerate(
-                zip(_BETAS, stretched_molecules, stretched_pair_masks)
-            ):
-                stretched_ao = ni.eval_ao(
-                    stretched_mol,
-                    coords,
-                    deriv=0,
-                    non0tab=mask,
-                    cutoff=grids.cutoff,
-                )
-                if spin == 0:
-                    eta_total = _eta35_from_ao_dm(
-                        stretched_ao, ao_dm_total
-                    )
-                    np.multiply(eta_total, 0.5, out=eta[0])
-                    eta[1] = eta[0]
-                else:
-                    eta[0] = _eta35_from_ao_dm(stretched_ao, ao_dm_a)
-                    eta[1] = _eta35_from_ao_dm(stretched_ao, ao_dm_b)
-                r35_rho[:, 6] = eta
-                _, _, dlocal, db05 = _r35_values_and_derivatives(
-                    r35_rho, beta
-                )
-                r35_derivative = (
-                    coefficients[66 + 2 * beta_index] * dlocal
-                    + coefficients[67 + 2 * beta_index] * db05
-                )
-                if spin == 0:
-                    r35_derivative = 0.5 * (
-                        r35_derivative[0] + r35_derivative[1]
-                    )
-                    weighted_vvars += (
-                        weight[None, :] * r35_derivative[:5]
-                    )
-                    eta_weight = 0.5 * weight * r35_derivative[5]
-                    aow = numint._scale_ao_sparse(
-                        ao[0], eta_weight, mask, ao_loc, out=aow
-                    )
-                    numint._dot_ao_ao_sparse(
-                        stretched_ao,
-                        aow,
-                        None,
-                        nbins,
-                        mask,
-                        stretched_pair_mask,
-                        ao_loc,
-                        hermi=0,
-                        out=vmat,
-                    )
-                else:
-                    weighted_vvars += (
-                        weight[None, None, :] * r35_derivative[:, :5]
-                    )
-                    for spin_index in range(2):
-                        eta_weight = (
-                            0.5
-                            * weight
-                            * r35_derivative[spin_index, 5]
-                        )
-                        aow = numint._scale_ao_sparse(
-                            ao[0], eta_weight, mask, ao_loc, out=aow
-                        )
-                        numint._dot_ao_ao_sparse(
-                            stretched_ao,
-                            aow,
-                            None,
-                            nbins,
-                            mask,
-                            stretched_pair_mask,
-                            ao_loc,
-                            hermi=0,
-                            out=vmat[spin_index],
-                        )
-
-            if spin == 0:
-                weighted_vvars[0] *= 0.5
-                weighted_vvars[4] *= 0.5
-                aow = numint._scale_ao_sparse(
-                    ao[:4], weighted_vvars[:4], mask, ao_loc, out=aow
-                )
-                numint._dot_ao_ao_sparse(
-                    ao[0],
-                    aow,
-                    None,
-                    nbins,
-                    mask,
-                    pair_mask,
-                    ao_loc,
-                    hermi=0,
-                    out=vmat,
-                )
-                numint._tau_dot_sparse(
-                    ao,
-                    ao,
-                    weighted_vvars[4],
-                    nbins,
-                    mask,
-                    pair_mask,
-                    ao_loc,
-                    out=vtau,
-                )
-            else:
-                weighted_vvars[:, 0] *= 0.5
-                weighted_vvars[:, 4] *= 0.5
-                for spin_index in range(2):
-                    weighted = weighted_vvars[spin_index]
-                    aow = numint._scale_ao_sparse(
-                        ao[:4], weighted[:4], mask, ao_loc, out=aow
-                    )
-                    numint._dot_ao_ao_sparse(
-                        ao[0],
-                        aow,
-                        None,
-                        nbins,
-                        mask,
-                        pair_mask,
-                        ao_loc,
-                        hermi=0,
-                        out=vmat[spin_index],
-                    )
-                    numint._tau_dot_sparse(
-                        ao,
-                        ao,
-                        weighted[4],
-                        nbins,
-                        mask,
-                        pair_mask,
-                        ao_loc,
-                        out=vtau[spin_index],
-                    )
-            grid_offset = stop
-
-        if spin == 0:
-            vmat = lib.hermi_sum(vmat) + vtau
-            vmat -= 0.5 * coefficients[78] * raw_k
-        else:
-            vmat = lib.hermi_sum(
-                vmat, axes=(0, 2, 1)
-            ) + vtau
-            vmat -= coefficients[78] * raw_k
-        primary_potential_time = (
-            time.perf_counter() - primary_potential_start
-        )
-
-        nlc_potential_time = 0.0
-        if not fused_nlc:
-            nlc_potential_start = time.perf_counter()
-            vv10_vmat = _contract_vv10_potential(
-                ni,
-                mol,
-                nlcgrids,
-                vv10_vxc,
-                max_memory=max_memory,
-            )
-            if spin == 0:
-                vmat += coefficients[77] * vv10_vmat
-            else:
-                vmat += coefficients[77] * vv10_vmat[None, :, :]
-            nlc_potential_time = (
-                time.perf_counter() - nlc_potential_start
-            )
-
+            if "vv10_vmat" not in nlc_data:
+                nlc_data["vv10_vmat"] = _contract_vv10_potential(
+                    ni, mol, nlcgrids, nlc_data["vv10_vxc"], max_memory=max_memory)
+                nlc_pass = 1
+            vmat += coefficients[_VV10_SLOT] * nlc_data["vv10_vmat"]
+        nlc_potential_time = time.perf_counter() - nlc_start if not fused_nlc else 0.0
+        vmat -= (0.5 if spin == 0 else 1.0) * coefficients[_HF_SLOT] * raw_k
+        potential_time = time.perf_counter() - potential_start
+        self._remember_nonlocal(key, nlc_data, max_memory)
+        primary_passes = 1 + int(fresh_density)
+        density_passes = int(not fused_nlc) if fresh_density else int(not reused_nlc)
         self.last_timing = {
-            "feature_integration": (
-                primary_feature_time + nlc_density_time
-            ),
-            "primary_feature_integration": primary_feature_time,
-            "nlc_density": nlc_density_time,
-            "vv10": vv10_time,
-            "mixer": mixer_time,
-            "potential_contraction": (
-                primary_potential_time + nlc_potential_time
-            ),
-            "primary_potential_contraction": primary_potential_time,
-            "nlc_potential_contraction": nlc_potential_time,
-            "jk": float(jk_time),
-            "grid_passes": 2 if fused_nlc else 4,
-            "primary_grid_passes": 2,
-            "nlc_grid_passes": 0 if fused_nlc else 2,
-            "vv10_evaluations": 1,
-            "jk_builds": 1,
+            **workspace.stats,
+            **getattr(self, "_last_vv10_stats", {}),
+            "feature_integration": feature_time - vv10_time, "mixer": mixer_time,
+            "primary_feature_integration": max(0.0, feature_time - density_time - vv10_time),
+            "primary_potential_contraction": primary_time,
+            "nlc_density": density_time, "nlc_potential_contraction": nlc_potential_time,
+            "potential_contraction": potential_time, "vv10": vv10_time,
+            "jk": float(jk_time), "grid_passes": primary_passes + density_passes + nlc_pass,
+            "primary_grid_passes": primary_passes,
+            "nlc_grid_passes": density_passes + nlc_pass,
+            "vv10_evaluations": int(fresh_density or not reused_nlc), "jk_builds": int(jk_time > 0),
         }
-        return (
-            nelec,
-            features,
-            float(mixer_result.energy),
-            coefficients,
-            vmat,
-        )
+        energy = float(result.energy)
+        if model.hf_coeff:
+            energy += model.hf_coeff * self._exchange_feature(dm, raw_k, spin)
+        return nelec, features, energy, np.asarray(result.gradient), vmat
 
     def integrate_features(
         self,
@@ -2274,11 +1753,17 @@ class ML26FeatureEvaluator:
         xctype="MGGA",
         method=None,
         nlcgrids=None,
+        _scf_raw_k=None,
+        _scf_data=None,
+        _scf_workspace=None,
+        _scf_replay=None,
     ):
         if spin not in (0, 1):
             raise ValueError(f"Unsupported spin {spin}")
         if nlcgrids is None:
             nlcgrids = grids
+        workspace = _scf_workspace
+        replay = {} if _scf_replay is None else _scf_replay
         fused_nlc = self._uses_fused_nlc_grid(grids, nlcgrids)
         stretched_molecules = self._stretched_data(mol, ni.cutoff)[0]
         nao = mol.nao_nr()
@@ -2294,7 +1779,9 @@ class ML26FeatureEvaluator:
 
         if spin == 0:
             dm_total = np.asarray(dm, dtype=np.float64)
-            make_rho = ni._gen_rho_evaluator(mol, dm_total, 1, False, grids)[0]
+            density_input = dm if _scf_raw_k is not None else dm_total
+            make_rho = (workspace.makers[0] if workspace is not None else
+                        ni._gen_rho_evaluator(mol, density_input, 1, False, grids)[0])
             nelec = 0.0
         else:
             dma, dmb = numint._format_uks_dm(dm)
@@ -2303,49 +1790,68 @@ class ML26FeatureEvaluator:
                 np.asarray(dmb, dtype=np.float64),
             )
             dm_total = spin_dms[0] + spin_dms[1]
-            make_rhoa = ni._gen_rho_evaluator(mol, spin_dms[0], 1, False, grids)[0]
-            make_rhob = ni._gen_rho_evaluator(mol, spin_dms[1], 1, False, grids)[0]
+            density_inputs = (dma, dmb) if _scf_raw_k is not None else spin_dms
+            if workspace is not None:
+                make_rhoa, make_rhob = workspace.makers
+            else:
+                make_rhoa = ni._gen_rho_evaluator(mol, density_inputs[0], 1, False, grids)[0]
+                make_rhob = ni._gen_rho_evaluator(mol, density_inputs[1], 1, False, grids)[0]
             nelec = np.zeros(2, dtype=np.float64)
 
         spin_rho = None
         eta = None
         r35_rho = None
         grid_offset = 0
-        for ao, mask, weight, coords in ni.block_loop(
-            mol, grids, nao, 1, max_memory=max_memory
-        ):
+        blocks = (workspace.blocks() if workspace is not None else
+                  ni.block_loop(mol, grids, nao, 1, max_memory=max_memory))
+        for ao, mask, weight, coords in blocks:
             ngrid = weight.size
             if spin_rho is None or spin_rho.shape != (2, 5, ngrid):
                 spin_rho = np.empty((2, 5, ngrid), dtype=np.float64)
                 eta = np.empty((2, ngrid), dtype=np.float64)
                 r35_rho = None
             if spin == 0:
-                rho_total = make_rho(0, ao, mask, xctype)
+                rho_total = (workspace.rho(ao, mask)[0] if workspace is not None else
+                             make_rho(0, ao, mask, xctype))
                 nelec += np.dot(weight, rho_total[0])
-                semilocal_features += self._semilocal.eval_integral_features(
-                    rho_total, weight, spin=0, out=semilocal_block
-                )
+                if workspace is None:
+                    semilocal_features += self._semilocal.eval_integral_features(
+                        rho_total, weight, spin=0, out=semilocal_block)
+                else:
+                    semilocal_features += workspace.call("feature_values",
+                        self._semilocal.eval_integral_features, rho_total, weight,
+                        spin=0, out=semilocal_block, points=ngrid)
                 np.multiply(rho_total, 0.5, out=spin_rho[0])
                 spin_rho[1] = spin_rho[0]
-                ao_dm_total = _r35_ao_dm(
-                    mol, ao[0], dm_total, mask, ao_loc
-                )
+                projection_start = time.perf_counter()
+                ao_dm_total = _r35_ao_dm(mol, ao[0], dm_total, mask, ao_loc)
             else:
-                rho_a = make_rhoa(0, ao, mask, xctype)
-                rho_b = make_rhob(0, ao, mask, xctype)
+                if workspace is not None:
+                    rho_a, rho_b = workspace.rho(ao, mask)
+                else:
+                    rho_a = make_rhoa(0, ao, mask, xctype)
+                    rho_b = make_rhob(0, ao, mask, xctype)
                 nelec[0] += np.dot(weight, rho_a[0])
                 nelec[1] += np.dot(weight, rho_b[0])
-                semilocal_features += self._semilocal.eval_integral_features(
-                    (rho_a, rho_b), weight, spin=1, out=semilocal_block
-                )
+                if workspace is None:
+                    semilocal_features += self._semilocal.eval_integral_features(
+                        (rho_a, rho_b), weight, spin=1, out=semilocal_block)
+                else:
+                    semilocal_features += workspace.call("feature_values",
+                        self._semilocal.eval_integral_features, (rho_a, rho_b), weight,
+                        spin=1, out=semilocal_block, points=ngrid)
                 spin_rho[0] = rho_a
                 spin_rho[1] = rho_b
+                projection_start = time.perf_counter()
                 ao_dm_a = _r35_ao_dm(
                     mol, ao[0], spin_dms[0], mask, ao_loc
                 )
                 ao_dm_b = _r35_ao_dm(
                     mol, ao[0], spin_dms[1], mask, ao_loc
                 )
+            if workspace is not None:
+                workspace.add("r35_projection_seconds", time.perf_counter() - projection_start)
+                workspace.add("r35_projection_points", ngrid * (1 + spin))
             stop = grid_offset + ngrid
             if fused_nlc:
                 if spin == 0:
@@ -2356,16 +1862,18 @@ class ML26FeatureEvaluator:
                     )
             eta.fill(0.0)
             r35_rho = _r35_rho(spin_rho, eta, out=r35_rho)
+            if self._native_r35 and workspace is not None:
+                prepared_r35 = workspace.call("r35_prepare", self._prepare_r35,
+                    r35_rho, deriv="dlocal" in replay, points=ngrid)
+            else:
+                prepared_r35 = self._prepare_r35(r35_rho, deriv="dlocal" in replay)
             for beta_index, (beta, stretched_mol) in enumerate(
                 zip(_BETAS, stretched_molecules)
             ):
-                stretched_ao = ni.eval_ao(
-                    stretched_mol,
-                    coords,
-                    deriv=0,
-                    non0tab=mask,
-                    cutoff=grids.cutoff,
-                )
+                mixed_mask = _mixed_ao_screen(stretched_mol, coords, mask, grids.cutoff)
+                stretched_ao = (workspace.stretched_ao(beta_index, stretched_mol, coords, mixed_mask)
+                    if workspace is not None else ni.eval_ao(stretched_mol, coords, deriv=0,
+                        non0tab=mixed_mask, cutoff=grids.cutoff))
                 if spin == 0:
                     eta_total = _eta35_from_ao_dm(
                         stretched_ao, ao_dm_total
@@ -2376,15 +1884,33 @@ class ML26FeatureEvaluator:
                     eta[0] = _eta35_from_ao_dm(stretched_ao, ao_dm_a)
                     eta[1] = _eta35_from_ao_dm(stretched_ao, ao_dm_b)
                 r35_rho[:, 6] = eta
-                local_hybrid, b05 = _r35_values(
-                    r35_rho, beta
-                )
+                if "eta" in replay:
+                    copy_start = time.perf_counter()
+                    replay["eta"][beta_index, :, grid_offset:stop] = eta[:replay["eta"].shape[1]]
+                    workspace.add("cache_copy_seconds", time.perf_counter() - copy_start)
+                if "dlocal" in replay:
+                    local_hybrid, b05, dlocal, db05 = workspace.call(
+                        "r35_derivatives", self._evaluate_r35,
+                        r35_rho, beta, prepared=prepared_r35, points=ngrid)
+                    copy_start = time.perf_counter()
+                    if replay["dlocal"].shape[1] == 1:
+                        dlocal = .5 * (dlocal[0] + dlocal[1])[None]
+                        db05 = .5 * (db05[0] + db05[1])[None]
+                    replay["dlocal"][beta_index, :, :, grid_offset:stop] = dlocal
+                    replay["db05"][beta_index, :, :, grid_offset:stop] = db05
+                    workspace.add("cache_copy_seconds", time.perf_counter() - copy_start)
+                elif workspace is not None:
+                    local_hybrid, b05 = workspace.call("r35_values", self._evaluate_r35,
+                        r35_rho, beta, deriv=False, prepared=prepared_r35, points=ngrid)
+                else:
+                    local_hybrid, b05 = self._evaluate_r35(r35_rho, beta, deriv=False, prepared=prepared_r35)
                 r35_features[2 * beta_index] += np.dot(
                     weight, local_hybrid[0] + local_hybrid[1]
                 )
                 r35_features[2 * beta_index + 1] += np.dot(weight, b05)
             grid_offset = stop
 
+        nlc_density_start = time.perf_counter()
         if not fused_nlc:
             vv10_rho = _collect_total_gga_density(
                 ni,
@@ -2394,29 +1920,29 @@ class ML26FeatureEvaluator:
                 hermi=1,
                 max_memory=max_memory,
             )
-        vv10_energy = _vv10_energy(
-            vv10_rho,
-            np.asarray(nlcgrids.coords),
-            np.asarray(nlcgrids.weights),
-        )
-        features = np.concatenate(
-            (
-                semilocal_features[:_ML25_NFEATURES],
-                r35_features,
-                semilocal_features[_ML25_NFEATURES:],
-                np.asarray((vv10_energy,)),
-                np.asarray(
-                    (
-                        _hf_exchange_energy(
-                            mol,
-                            dm,
-                            spin=spin,
-                            method=method,
-                        ),
-                    )
-                ),
-            )
-        )
+        nlc_density_time = time.perf_counter() - nlc_density_start if not fused_nlc else 0.0
+        if _scf_raw_k is None:
+            vv10_energy = self._evaluate_vv10(vv10_rho, nlcgrids.coords, nlcgrids.weights,
+                                               deriv=False, max_memory=max_memory)
+            exchange_energy = _hf_exchange_energy(mol, dm, spin=spin, method=method)
+        else:
+            vv10_start = time.perf_counter()
+            vv10_energy, vv10_vxc = self._evaluate_vv10(
+                vv10_rho, nlcgrids.coords, nlcgrids.weights, deriv=True, max_memory=max_memory)
+            vv10_time = time.perf_counter() - vv10_start
+            exchange_energy = self._exchange_feature(dm, _scf_raw_k, spin)
+            data = {"vv10_energy": vv10_energy, "vv10_vxc": vv10_vxc,
+                    "raw_k": np.array(_scf_raw_k, copy=True),
+                    "_timing": (nlc_density_time, vv10_time)}
+            if _scf_data is not None:
+                _scf_data.update(data)
+            self._remember_nonlocal(
+                self._intermediate_key(ni, mol, grids, nlcgrids, dm, spin), data, max_memory)
+        features = np.empty(self.nfeatures)
+        features[self._local_to_model] = semilocal_features
+        features[_R35_SLOTS.ravel()] = r35_features
+        features[_VV10_SLOT] = vv10_energy
+        features[_HF_SLOT] = exchange_energy
         return nelec, features
 
 

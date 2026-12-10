@@ -16,3 +16,4 @@ class IFDFTEnergyResult:
     nelec: float
     converged_density: bool | None
     density_mf: object | None
+    feature_version: str | None = None

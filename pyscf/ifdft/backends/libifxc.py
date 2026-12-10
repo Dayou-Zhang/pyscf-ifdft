@@ -49,6 +49,18 @@ def describe_feature(key: str, index: int) -> FeatureInfo:
 
 
 class IFXCFeatureSet:
+    """Evaluate libifxc features and their density derivatives.
+
+    Use ``exc``, ``vxc``, ``fxc``, and ``kxc`` for values and derivatives
+    through third order, or their combined forms for several orders at once.
+    These operations return named arrays in :class:`MGGAResult`. Values use
+    ``(point, feature)`` order; full derivatives use
+    ``(component, point, feature)`` order. ``integrate`` returns features
+    integrated with the supplied quadrature weights.
+
+    Use as a context manager or call ``close()`` to release backend resources.
+    """
+
     def __init__(self, key: str):
         self.key = canonical_feature_set_key(key)
         self.info = describe_feature_set(self.key)
@@ -83,176 +95,46 @@ class IFXCFeatureSet:
     def feature_labels(self) -> tuple[str, ...]:
         return self.info.labels
 
-    def eval_block(self, rho, sigma, tau, weights=None, *, spin: int, **flags):
+    def _evaluate(self, operation, rho, sigma, tau, *, spin, **kwargs):
         if self._closed:
             raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_evaluator_block(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            sigma,
-            tau,
-            weights,
-            spin=spin,
-            **flags,
-        )
+        return _libifxc._evaluate(self._handle, self.nfeatures, operation,
+                                 rho, sigma, tau, spin=spin, **kwargs)
 
-    def eval_weighted_vvars(self, rho, sigma, tau, rho_gradient, weights, feature_gradient, *, spin: int, out=None):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_weighted_vvars(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            sigma,
-            tau,
-            rho_gradient,
-            weights,
-            feature_gradient,
-            spin=spin,
-            out=out,
-        )
+    def integrate(self, rho, sigma, tau, weights, *, spin, out=None):
+        return self._evaluate("integrate", rho, sigma, tau, spin=spin, weights=weights, out=out)
 
-    def eval_weighted_vvars_from_pyscf_mgga(self, rho, weights, feature_gradient, *, spin: int, out=None):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_weighted_vvars_from_pyscf_mgga(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            weights,
-            feature_gradient,
-            spin=spin,
-            out=out,
-        )
+    def vxc_contracted(self, rho, sigma, tau, coefficients, *, spin, out=None):
+        return self._evaluate("vxc_contracted", rho, sigma, tau, spin=spin,
+                              coefficients=coefficients, out=out)
 
-    def eval_weighted_vvars_batch_from_pyscf_mgga(
-        self, rho, weights, feature_gradients, *, spin: int, out=None
-    ):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_weighted_vvars_batch_from_pyscf_mgga(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            weights,
-            feature_gradients,
-            spin=spin,
-            out=out,
-        )
+    def vxc_fxc_contracted(self, rho, sigma, tau, coefficients, *, spin, out=None, jacobian=None):
+        return self._evaluate("vxc_fxc_contracted", rho, sigma, tau, spin=spin,
+                              coefficients=coefficients, out=out, jacobian=jacobian)
 
-    def eval_features_from_pyscf_mgga(self, rho, weights, *, spin: int, out=None):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_features_from_pyscf_mgga(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            weights,
-            spin=spin,
-            out=out,
-        )
+    def exc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("exc", rho, sigma, tau, spin=spin, out=out)
 
-    def eval_feature_directional_from_pyscf_mgga(self, rho0, rho1, weights, *, spin: int, out=None):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_feature_directional_from_pyscf_mgga(
-            self._handle,
-            self.info.nfeatures,
-            rho0,
-            rho1,
-            weights,
-            spin=spin,
-            out=out,
-        )
+    def vxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("vxc", rho, sigma, tau, spin=spin, out=out)
 
-    def eval_weighted_response_from_pyscf_mgga(self, rho0, rho1, weights, feature_gradient, *, spin: int, out=None):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_weighted_response_from_pyscf_mgga(
-            self._handle,
-            self.info.nfeatures,
-            rho0,
-            rho1,
-            weights,
-            feature_gradient,
-            spin=spin,
-            out=out,
-        )
+    def fxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("fxc", rho, sigma, tau, spin=spin, out=out)
 
-    def eval_response_batch_from_pyscf_mgga(
-        self,
-        rho0,
-        rho1_batch,
-        weights,
-        feature_gradient,
-        *,
-        spin: int,
-        out_kernel=None,
-        out_dfeatures=None,
-    ):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_response_batch_from_pyscf_mgga(
-            self._handle,
-            self.info.nfeatures,
-            rho0,
-            rho1_batch,
-            weights,
-            feature_gradient,
-            spin=spin,
-            out_kernel=out_kernel,
-            out_dfeatures=out_dfeatures,
-        )
+    def kxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("kxc", rho, sigma, tau, spin=spin, out=out)
 
-    def eval_feature_directional_derivative(self, rho, sigma, tau, drho, dsigma, dtau, weights, *, spin: int, out=None):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_feature_directional_derivative(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            sigma,
-            tau,
-            drho,
-            dsigma,
-            dtau,
-            weights,
-            spin=spin,
-            out=out,
-        )
+    def exc_vxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("exc_vxc", rho, sigma, tau, spin=spin, out=out)
 
-    def eval_weighted_response_vvars(
-        self,
-        rho,
-        sigma,
-        tau,
-        drho,
-        dsigma,
-        dtau,
-        rho_gradient,
-        drho_gradient,
-        weights,
-        feature_gradient,
-        *,
-        spin: int,
-        out=None,
-    ):
-        if self._closed:
-            raise RuntimeError("IFXCFeatureSet is closed")
-        return _libifxc._eval_weighted_response_vvars(
-            self._handle,
-            self.info.nfeatures,
-            rho,
-            sigma,
-            tau,
-            drho,
-            dsigma,
-            dtau,
-            rho_gradient,
-            drho_gradient,
-            weights,
-            feature_gradient,
-            spin=spin,
-            out=out,
-        )
+    def vxc_fxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("vxc_fxc", rho, sigma, tau, spin=spin, out=out)
+
+    def exc_vxc_fxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("exc_vxc_fxc", rho, sigma, tau, spin=spin, out=out)
+
+    def vxc_fxc_kxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("vxc_fxc_kxc", rho, sigma, tau, spin=spin, out=out)
+
+    def exc_vxc_fxc_kxc(self, rho, sigma, tau, *, spin, out=None):
+        return self._evaluate("exc_vxc_fxc_kxc", rho, sigma, tau, spin=spin, out=out)

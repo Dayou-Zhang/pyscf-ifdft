@@ -21,8 +21,13 @@ CMakeCache.txt
 CMakeFiles/
 CMakeInit.txt
 build.ninja
+/Makefile
+/pyscf/lib/Makefile
+/pyscf/lib/ifdft/Makefile
 cmake_install.cmake
 libifxc-build/
+ifdft-build.json
+_deps/
 
 # Coverage
 .coverage

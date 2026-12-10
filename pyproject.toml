@@ -4,11 +4,18 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pyscf-ifdft"
-version = "0.2.0"
-description = "Fixed-density integral-feature DFT evaluation for PySCF"
+version = "0.6.0"
+description = "PySCF integral-feature DFT extension"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "LICENSES/MPL-2.0.txt", "NOTICE"]
+license-files = [
+    "LICENSE",
+    "LICENSES/MPL-2.0.txt",
+    "NOTICE",
+    "LICENSES/libifxc/NOTICE",
+    "LICENSES/libifxc/LICENSE",
+    "LICENSES/libifxc/LICENSES/Apache-2.0.txt",
+]
 authors = [
     {name = "Dayou Zhang"},
     {name = "Yinan Shu"},
@@ -53,12 +60,16 @@ BUILD_SHARED_LIBS = "ON"
 [tool.scikit-build.sdist]
 include = [
     "CMakeLists.txt",
+    "cmake/*.cmake",
+    "tools/repair_wheel.py",
+    "tools/prepare_manylinux.sh",
+    "pyscf/ifdft/data/mlx26_param.npz",
     "LICENSE",
     "LICENSES/*.txt",
+    "LICENSES/libifxc/**",
     "MANIFEST.in",
     "NOTICE",
     "README.md",
-    "pyscf/ifdft/data/*.npz",
     "pyscf/lib/CMakeLists.txt",
     "pyscf/lib/ifdft/CMakeLists.txt",
     "pyscf/lib/ifdft/*.c",
@@ -68,12 +79,29 @@ exclude = [
     ".pytest_cache",
     ".pytest_cache/**",
     "**/__pycache__/**",
+    "**/CMakeFiles/**",
+    "**/CMakeCache.txt",
+    "**/CMakeInit.txt",
+    "**/cmake_install.cmake",
+    "**/build.ninja",
+    "**/.ninja_*",
+    "**/.skbuild-info.json",
+    "**/ifdft-build.json",
+    "**/*.so",
+    "**/*.so.*",
+    "**/*.dylib",
+    "**/*.dll",
 ]
 
 [tool.cibuildwheel]
 test-sources = ["tests"]
-test-requires = ["pytest"]
+test-requires = ["pytest", "pyelftools"]
 test-command = "python -m pytest -q tests"
+config-settings = { "cmake.define.IFXC_MODEL_BLAS" = "ON", "cmake.define.IFXC_BLAS_VENDOR" = "OpenBLAS", "cmake.define.IFDFT_RELEASE_WHEEL" = "ON" }
 
 [tool.cibuildwheel.linux]
-environment = { CMAKE_BUILD_PARALLEL_LEVEL = "2" }
+before-all = "bash {project}/tools/prepare_manylinux.sh"
+before-build = "python -m pip install pyelftools"
+environment = { CMAKE_BUILD_PARALLEL_LEVEL = "4", OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "4", IFDFT_WHEEL_LICENSE_DIR = "/tmp/ifdft-wheel-licenses" }
+environment-pass = ["IFDFT_LIBIFXC_SOURCE_DIR", "CMAKE_PREFIX_PATH", "OpenBLAS_ROOT"]
+repair-wheel-command = "python {project}/tools/repair_wheel.py {wheel} {dest_dir}"

@@ -1,11 +1,11 @@
 import numpy as np
 
-from pyscf import dft, gto
+from pyscf import dft, gto, ifdft
 from pyscf.dft import numint
 
 from pyscf.ifdft.ifxc import IFXCEvaluator
 from pyscf.ifdft.numint import IntegralFeatureNumInt
-from pyscf.ifdft.registry import get_functional
+from pyscf.ifdft.streaming import IFStreamingNumInt
 
 
 def _small_grid(mol):
@@ -92,31 +92,27 @@ def _reference_integral_features(evaluator, rho, weight, *, spin):
         rho_arr, sigma_arr, tau_arr, _ = _rks_semilocal_input(rho)
     else:
         rho_arr, sigma_arr, tau_arr, _, _ = _uks_semilocal_input(rho)
-    block = evaluator._backend.eval_block(
+    block = evaluator._backend.exc(
         rho_arr,
         sigma_arr,
         tau_arr,
-        weight,
         spin=spin,
-        want_integral_features=True,
     )
-    return np.asarray(block.features, dtype=np.float64)
+    return np.einsum('gf,g->f', block.zk, weight)
 
 
 def _reference_weighted_first_derivatives(evaluator, rho, weight, coeff, *, spin):
     if spin == 0:
         rho_arr, sigma_arr, tau_arr, grad = _rks_semilocal_input(rho)
-        block = evaluator._backend.eval_block(
+        block = evaluator._backend.vxc(
             rho_arr,
             sigma_arr,
             tau_arr,
-            weight,
             spin=0,
-            want_first_derivatives=True,
         )
-        d_rho = np.tensordot(block.d_rho, coeff, axes=([1], [0]))
-        d_sigma = np.tensordot(block.d_sigma, coeff, axes=([1], [0]))
-        d_tau = np.tensordot(block.d_tau, coeff, axes=([1], [0]))
+        d_rho = (np.einsum('kgf,f->kg', block.vrho, coeff)*weight).T
+        d_sigma = (np.einsum('kgf,f->kg', block.vsigma, coeff)*weight).T
+        d_tau = (np.einsum('kgf,f->kg', block.vtau, coeff)*weight).T
         expected = np.zeros((5, rho_arr.shape[1]), dtype=np.float64)
         expected[0] = d_rho[:, 0]
         expected[1:4] = 2.0 * d_sigma[:, 0] * grad
@@ -124,17 +120,15 @@ def _reference_weighted_first_derivatives(evaluator, rho, weight, coeff, *, spin
         return expected
 
     rho_arr, sigma_arr, tau_arr, grad_a, grad_b = _uks_semilocal_input(rho)
-    block = evaluator._backend.eval_block(
+    block = evaluator._backend.vxc(
         rho_arr,
         sigma_arr,
         tau_arr,
-        weight,
         spin=1,
-        want_first_derivatives=True,
     )
-    d_rho = np.tensordot(block.d_rho, coeff, axes=([1], [0]))
-    d_sigma = np.tensordot(block.d_sigma, coeff, axes=([1], [0]))
-    d_tau = np.tensordot(block.d_tau, coeff, axes=([1], [0]))
+    d_rho = (np.einsum('kgf,f->kg', block.vrho, coeff)*weight).T
+    d_sigma = (np.einsum('kgf,f->kg', block.vsigma, coeff)*weight).T
+    d_tau = (np.einsum('kgf,f->kg', block.vtau, coeff)*weight).T
     expected = np.zeros((2, 5, rho_arr.shape[1]), dtype=np.float64)
     expected[0, 0] = d_rho[:, 0]
     expected[1, 0] = d_rho[:, 1]
@@ -149,7 +143,7 @@ def test_integrate_ml25_features_rks_matches_block_backend():
     mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", spin=0, verbose=0)
     grids = _small_grid(mol)
     dm = dft.RKS(mol).get_init_guess()
-    ni = IntegralFeatureNumInt(get_functional("ML25"))
+    ni = IntegralFeatureNumInt(ifdft.get_functional("ML25"))
 
     features, nelec = ni.integrate_features(mol, grids, dm, spin=0)
     expected_features, expected_nelec = _manual_rks_features(ni, mol, grids, dm)
@@ -158,14 +152,14 @@ def test_integrate_ml25_features_rks_matches_block_backend():
     assert np.all(np.isfinite(features))
     assert np.allclose(features, expected_features)
     assert np.allclose(nelec, expected_nelec)
-    assert ni.last_feature_labels == get_functional("ML25").feature_labels
+    assert ni.last_feature_labels == ifdft.get_functional("ML25").feature_labels
 
 
 def test_integrate_ml25_features_uks_matches_block_backend():
     mol = gto.M(atom="Li 0 0 0", basis="sto-3g", spin=1, verbose=0)
     grids = _small_grid(mol)
     dm = dft.UKS(mol).get_init_guess()
-    ni = IntegralFeatureNumInt(get_functional("ML25"))
+    ni = IntegralFeatureNumInt(ifdft.get_functional("ML25"))
 
     features, nelec = ni.integrate_features(mol, grids, dm, spin=1)
     expected_features, expected_nelec = _manual_uks_features(ni, mol, grids, dm)
@@ -174,6 +168,52 @@ def test_integrate_ml25_features_uks_matches_block_backend():
     assert np.all(np.isfinite(features))
     assert np.allclose(features, expected_features)
     assert np.allclose(nelec, expected_nelec)
+
+
+def test_rks_feature_potential_matches_feature_finite_difference():
+    mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", spin=0, verbose=0)
+    grids = _small_grid(mol)
+    dm0 = dft.RKS(mol).get_init_guess()
+    ni = IntegralFeatureNumInt(ifdft.get_functional("ML25"))
+    idx = 4
+    coeff = np.zeros(66)
+    coeff[idx] = 1.0
+    vmat = IFStreamingNumInt(ni, mol, grids, 0).contract_vmat(dm0, coeff)
+
+    rng = np.random.default_rng(11)
+    dm1 = _symmetrize(rng.normal(size=dm0.shape))
+    dm1 /= np.linalg.norm(dm1)
+    eps = 1e-5
+
+    fp = ni.integrate_features(mol, grids, dm0 + eps * dm1, spin=0)[0][idx]
+    fm = ni.integrate_features(mol, grids, dm0 - eps * dm1, spin=0)[0][idx]
+    fd = (fp - fm) / (2 * eps)
+    analytic = np.einsum("ij,ji->", vmat, dm1)
+
+    assert np.allclose(analytic, fd, rtol=5e-5, atol=5e-6)
+
+
+def test_uks_feature_potential_matches_feature_finite_difference():
+    mol = gto.M(atom="Li 0 0 0", basis="sto-3g", spin=1, verbose=0)
+    grids = _small_grid(mol)
+    dm0 = dft.UKS(mol).get_init_guess()
+    ni = IntegralFeatureNumInt(ifdft.get_functional("ML25"))
+    idx = 12
+    coeff = np.zeros(66)
+    coeff[idx] = 1.0
+    vmat = IFStreamingNumInt(ni, mol, grids, 1).contract_vmat(dm0, coeff)
+
+    rng = np.random.default_rng(12)
+    dm1 = _symmetrize(rng.normal(size=np.asarray(dm0).shape))
+    dm1 /= np.linalg.norm(dm1)
+    eps = 1e-5
+
+    fp = ni.integrate_features(mol, grids, np.asarray(dm0) + eps * dm1, spin=1)[0][idx]
+    fm = ni.integrate_features(mol, grids, np.asarray(dm0) - eps * dm1, spin=1)[0][idx]
+    fd = (fp - fm) / (2 * eps)
+    analytic = np.einsum("xij,xji->", vmat, dm1)
+
+    assert np.allclose(analytic, fd, rtol=5e-5, atol=5e-6)
 
 
 def test_weighted_first_derivatives_accept_5_and_6_component_mgga_inputs():

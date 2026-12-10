@@ -1,10 +1,9 @@
 # pyscf-ifdft
 
-`pyscf-ifdft` is a [PySCF](https://pyscf.org) extension for evaluating
-integral-feature density functionals on PySCF densities. Integral-feature DFT
-is a new generalization of Kohn–Sham theory. The extension provides the ability
-to run ML25@MN15 and ML26@MN15 calculations through `IFPostRKS` and
-`IFPostUKS`.
+`pyscf-ifdft` is a [PySCF](https://pyscf.org) extension for integral-feature
+density functional theory, a generalization of Kohn–Sham theory. It supports
+self-consistent calculations and evaluation on fixed PySCF densities with
+ML25, ML26, and MLX26.
 
 ## Installation
 
@@ -12,13 +11,30 @@ to run ML25@MN15 and ML26@MN15 calculations through `IFPostRKS` and
 python -m pip install pyscf-ifdft
 ```
 
-Binary wheels include the compiled backend. Source builds obtain
-[`libifxc`](https://github.com/Dayou-Zhang/libifxc) automatically.
+Binary wheels include the compiled backend. Source builds require CMake 3.22+,
+LP64 OpenBLAS or Intel MKL development files, and libifxc 3.x with API 7.
+To use an existing libifxc source checkout, set `IFDFT_LIBIFXC_SOURCE_DIR`
+to its path before installing.
 
-## Example
+## Self-consistent calculations
 
-The following carries out an unrestricted ML25@MN15 density functional
-calculation on the $\ce{NH2}$ radical:
+```python
+from pyscf import gto, ifdft
+
+mol = gto.M(atom="Li 0 0 0", basis="sto-3g", spin=1)
+mf = ifdft.UIF(mol, xc="ML26")
+energy = mf.kernel()
+print(energy)
+```
+
+Use `RIF` for a restricted calculation. Both methods support stability
+analysis through `mf.stability()`, Newton SCF, and spin-free X2C. Nuclear
+gradients and excited-state calculations are not supported.
+
+## Fixed-density calculations
+
+The following example evaluates ML25 on an unrestricted MN15 density
+(ML25@MN15) for the NH₂ radical:
 
 ```python
 from pyscf import dft, gto, ifdft
@@ -38,16 +54,30 @@ print(result.e_tot)
 `kernel()` returns an `IFDFTEnergyResult` containing the total energy,
 integral features, and energy components.
 
+Pass `feature_file="features.h5"` to save the integral features, classical
+energy, and electron count in HDF5 format. Choose a new path for each export;
+existing files are not overwritten.
+
 See the [`examples`](examples) directory for density generation with
-`density_xc`, checkpoint input, HDF5 feature export, ML26, and X2C calculations.
+`density_xc`, checkpoint input, HDF5 feature export, self-consistent
+calculations, stability analysis, and X2C calculations.
 
 ## References
 
-1. Zhang, D.; Shu, Y.; Truhlar, D. G. Reinventing Density Functional Theory
+1. **ML25:** Zhang, D.; Shu, Y.; Truhlar, D. G. Reinventing Density Functional Theory
    with Machine Learning on Integral Features. *J. Chem. Theory Comput.*
    **2026**, *22*, 6295–6303.
-   [https://doi.org/10.1021/acs.jctc.6c00999](https://doi.org/10.1021/acs.jctc.6c00999).
-2. Zhang, D.; Shu, Y.; Truhlar, D. G. Manuscript on ML26 in preparation.
+   [DOI: 10.1021/acs.jctc.6c00999](https://doi.org/10.1021/acs.jctc.6c00999).
+2. **ML26:** Zhang, D.; Shu, Y.; Janesko, B. G.; Truhlar, D. G.
+   ML26: New Ingredients for an Integral-Features Density Functional with
+   Broad Chemical Accuracy. *J. Chem. Theory Comput.* **2026**, *22*, 9901–9910.
+   [DOI: 10.1021/acs.jctc.6c01681](https://doi.org/10.1021/acs.jctc.6c01681).
+3. **MLX26:** Shu, Y.; Zhang, D.; Truhlar, D. G. Machine Intelligence Design
+   of a Universal Density Functional with Exact Orbital Exchange.
+   Manuscript under review.
+4. **Self-consistent IF-DFT:** Zhang, D.; Shu, Y.; Truhlar, D. G.
+   Self-Consistent Integral-Features Density Functional Theory.
+   Manuscript under review.
 
 ## License
 
@@ -57,6 +87,6 @@ and [`LICENSES/MPL-2.0.txt`](LICENSES/MPL-2.0.txt).
 
 ## Recommended citation
 
-D. Zhang, Y. Shu, and D. G. Truhlar, *pyscf-ifdft*, version 0.2.0,
+D. Zhang, Y. Shu, and D. G. Truhlar, *pyscf-ifdft*, version 0.6.0,
 University of Minnesota, Minneapolis, 2026.
 [https://github.com/Dayou-Zhang/pyscf-ifdft](https://github.com/Dayou-Zhang/pyscf-ifdft).

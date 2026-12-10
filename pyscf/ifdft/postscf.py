@@ -1,10 +1,13 @@
 import copy
+import errno
 import os
+from contextlib import contextmanager, suppress
 
 import h5py
 import numpy as np
 from pyscf import dft, lib, scf
 
+from ._energy import classical_energy_identity, exchange_coefficients
 from .features import build_context
 from .grids import DEFAULT_ATOM_GRID, IFGridManager, copy_grids
 from .numint import IntegralFeatureNumInt
@@ -25,7 +28,9 @@ def _clone_density_method(
     if x2c or source_x2c:
         density_mf = density_mf.x2c()
     if source is not None:
-        for attr in ("conv_tol", "conv_tol_grad", "max_cycle", "max_memory", "verbose", "chkfile", "direct_scf", "diis_space", "level_shift"):
+        # Keep the new method's own checkpoint: copying the source path would
+        # overwrite the supplied reference when density_xc runs a new SCF.
+        for attr in ("conv_tol", "conv_tol_grad", "max_cycle", "max_memory", "verbose", "direct_scf", "diis_space", "level_shift"):
             if hasattr(source, attr):
                 setattr(density_mf, attr, getattr(source, attr))
     if grids is not None:
@@ -92,92 +97,105 @@ def _trace_dm_matrix(dm, matrix):
 
 
 def _classical_energy_and_hf_exchange(
-    mol, dm, spin_polarized: bool, template=None, hf_coeff: float = 1.0
+    mol, dm, spin_polarized: bool, template=None, hf_coeff: float = 1.0,
+    rsh_coeff=(0.0, 0.0, 0.0),
 ):
+    """Return classical energy and the complete, weighted linear exchange."""
     mf = _template_or_hf_method(mol, spin_polarized, template=template)
     hcore = mf.get_hcore() if hasattr(mf, "get_hcore") else scf.hf.get_hcore(mol)
     e_nuc = float(mol.energy_nuc())
-    want_hf_exchange = abs(float(hf_coeff)) > 0.0
-
-    if spin_polarized:
-        dma, dmb = np.asarray(dm, dtype=np.float64)
-        dm_total = dma + dmb
-        e1 = _trace_dm_matrix(dm_total, hcore)
-        if want_hf_exchange:
-            vj, vk = mf.get_jk(mol, np.asarray((dma, dmb)), hermi=1, with_j=True, with_k=True)
-        else:
-            vj = mf.get_j(mol, np.asarray((dma, dmb)), hermi=1)
-            vk = None
-        vj = np.asarray(vj, dtype=np.float64)
-        vj_total = vj[0] + vj[1] if vj.ndim == 3 else vj
-        e_coul = 0.5 * _trace_dm_matrix(dm_total, vj_total)
-        if want_hf_exchange:
-            vk = np.asarray(vk, dtype=np.float64)
-            e_hf_exchange = -0.5 * (
-                _trace_dm_matrix(dma, vk[0])
-                + _trace_dm_matrix(dmb, vk[1])
-            )
-        else:
-            e_hf_exchange = 0.0
-        return e_nuc + e1 + e_coul, e_hf_exchange
-
     dm = np.asarray(dm, dtype=np.float64)
-    e1 = _trace_dm_matrix(dm, hcore)
-    if want_hf_exchange:
-        vj, vk = mf.get_jk(mol, dm, hermi=1, with_j=True, with_k=True)
-    else:
+    dm_total = dm.sum(axis=0) if spin_polarized else dm
+    e1 = _trace_dm_matrix(dm_total, hcore)
+    omega, alpha, hyb = exchange_coefficients(hf_coeff, rsh_coeff)
+    # Follow PySCF's SCF exchange decomposition, including pure SR/LR cases
+    # where building full-range K would do unnecessary work.
+    if hyb == 0.0 and alpha == 0.0:
         vj = mf.get_j(mol, dm, hermi=1)
         vk = None
-    e_coul = 0.5 * _trace_dm_matrix(dm, vj)
-    e_hf_exchange = (
-        -0.25 * _trace_dm_matrix(dm, vk) if want_hf_exchange else 0.0
-    )
+    elif omega == 0.0:
+        vj, vk = mf.get_jk(mol, dm, hermi=1, with_j=True, with_k=True)
+        vk = hyb * np.asarray(vk)
+    elif alpha == 0.0:
+        vj = mf.get_j(mol, dm, hermi=1)
+        vk = hyb * mf.get_k(mol, dm, hermi=1, omega=-omega)
+    elif hyb == 0.0:
+        vj = mf.get_j(mol, dm, hermi=1)
+        vk = alpha * mf.get_k(mol, dm, hermi=1, omega=omega)
+    else:
+        vj, vk = mf.get_jk(mol, dm, hermi=1, with_j=True, with_k=True)
+        vk = hyb * np.asarray(vk)
+        if alpha != hyb:
+            vk += (alpha - hyb) * mf.get_k(mol, dm, hermi=1, omega=omega)
+    vj = np.asarray(vj)
+    vj_total = vj.sum(axis=0) if spin_polarized and vj.ndim == 3 else vj
+    e_coul = 0.5 * _trace_dm_matrix(dm_total, vj_total)
+    factor = -0.5 if spin_polarized else -0.25
+    e_hf_exchange = (0.0 if vk is None else
+                     float(factor * np.sum(dm * np.asarray(vk).swapaxes(-1, -2))))
     return e_nuc + e1 + e_coul, e_hf_exchange
 
 
-def _cached_classical_energy_and_hf_exchange(template, dm, hf_coeff: float):
+def _cached_classical_energy_and_hf_exchange(
+    template, dm, hf_coeff: float, rsh_coeff=(0.0, 0.0, 0.0),
+):
     cache = getattr(template, "_ifdft_fixed_density_cache", None)
     if not isinstance(cache, dict):
+        return None
+    if cache.get("method_identity") != classical_energy_identity(template):
         return None
     cached_dm = np.asarray(cache.get("dm"))
     current_dm = np.asarray(dm)
     if cached_dm.shape != current_dm.shape or not np.array_equal(cached_dm, current_dm):
         return None
-    e_hf_exchange = cache.get("e_hf_exchange", cache.get("e_x"))
-    if e_hf_exchange is None and abs(float(hf_coeff)) > 0.0:
+    if cache.get("exchange_coefficients") != exchange_coefficients(hf_coeff, rsh_coeff):
         return None
     return (
         float(cache["e_classical"]),
-        0.0 if e_hf_exchange is None else float(e_hf_exchange),
+        float(cache["e_hf_exchange"]),
     )
 
 
-def _write_feature_file(feature_file, result, *, spin_polarized: bool):
-    feature_file = os.fspath(feature_file)
+@contextmanager
+def _new_feature_file(path):
+    if path is None:
+        yield None
+        return
+    path = os.path.abspath(path)
+    # An explicit export needs a disk file even if PySCF uses in-memory HDF5.
+    options = {"backing_store": True} if lib.param.H5F_WRITE_KWARGS.get("driver") == "core" else {}
+    try:
+        archive = lib.H5FileWrap(path, "x", **options)
+    except OSError as error:
+        # HDF5 can omit errno when another writer already has this file open.
+        if os.path.lexists(path):
+            raise FileExistsError(errno.EEXIST, "Feature file already exists", path) from error
+        raise
+    created = os.lstat(path)
+    try:
+        with archive:
+            yield archive
+    except BaseException:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(created, os.lstat(path)):
+                os.unlink(path)
+        raise
+
+
+def _write_feature_file(fh5, result, *, spin_polarized: bool):
     string_dtype = h5py.string_dtype(encoding="utf-8")
     feature_key = f"{result.functional.lower()}_features"
-    with lib.H5FileWrap(feature_file, "a") as fh5:
-        # Remove the legacy grouped schema when updating an existing file.
-        if "ifdft" in fh5:
-            del fh5["ifdft"]
-        for key in (feature_key, "e_classical", "nelec"):
-            if key in fh5:
-                del fh5[key]
-        features = fh5.create_dataset(
-            feature_key, data=np.asarray(result.features, dtype=np.float64)
-        )
-        features.attrs.create(
-            "feature_labels",
-            np.asarray(result.feature_labels, dtype=string_dtype),
-            dtype=string_dtype,
-        )
-        features.attrs["spin_polarized"] = bool(spin_polarized)
-        if result.density_xc is not None:
-            features.attrs["density_xc"] = result.density_xc
-        fh5.create_dataset("e_classical", data=np.float64(result.e_classical))
-        fh5.create_dataset(
-            "nelec", data=np.asarray(np.rint(result.nelec), dtype=np.int64)
-        )
+    features = fh5.create_dataset(feature_key, data=np.asarray(result.features, dtype=np.float64))
+    features.attrs.create(
+        "feature_labels", np.asarray(result.feature_labels, dtype=string_dtype), dtype=string_dtype
+    )
+    features.attrs["spin_polarized"] = bool(spin_polarized)
+    if result.feature_version is not None:
+        features.attrs["feature_version"] = result.feature_version
+    if result.density_xc is not None:
+        features.attrs["density_xc"] = result.density_xc
+    fh5.create_dataset("e_classical", data=np.float64(result.e_classical))
+    fh5.create_dataset("nelec", data=np.int64(np.rint(result.nelec)))
 
 
 class _IFPostBase(lib.StreamObject):
@@ -200,7 +218,7 @@ class _IFPostBase(lib.StreamObject):
         self.e_hf_exchange = None
         self.features = None
         self.density_mf = None
-        self.if_model = get_functional(xc)
+        self.if_model = get_functional(xc)._for_calculation()
         self.if_xc = self.if_model.name
         self._numint = IntegralFeatureNumInt(self.if_model)
         self.density_xc = density_xc
@@ -329,18 +347,19 @@ class _IFPostBase(lib.StreamObject):
         context = build_context(mol, spin_polarized=spin_polarized, grids=grids)
         e_ifxc = float(self.if_model.evaluate(feat, order=0, need_energy=True, context=context).energy)
         hf_coeff = float(getattr(self.if_model, "hf_coeff", 0.0))
+        rsh_coeff = self.if_model.rsh_coeff
         cached_energy = _cached_classical_energy_and_hf_exchange(
-            density_mf, dm, hf_coeff
+            density_mf, dm, hf_coeff, rsh_coeff
         )
         if cached_energy is None:
             e_classical, e_hf_exchange = _classical_energy_and_hf_exchange(
-                mol, dm, spin_polarized, template=density_mf, hf_coeff=hf_coeff
+                mol, dm, spin_polarized, template=density_mf,
+                hf_coeff=hf_coeff, rsh_coeff=rsh_coeff,
             )
         else:
             e_classical, e_hf_exchange = cached_energy
-        e_hf_exchange *= hf_coeff
         e_tot = e_classical + e_ifxc + e_hf_exchange
-        result = IFDFTEnergyResult(
+        return IFDFTEnergyResult(
             functional=self.if_xc,
             density_xc=self.density_xc,
             e_tot=float(e_tot),
@@ -352,11 +371,15 @@ class _IFPostBase(lib.StreamObject):
             nelec=float(np.sum(np.asarray(nelec, dtype=float))),
             converged_density=getattr(density_mf, "converged", None),
             density_mf=density_mf,
+            feature_version=self.if_model.feature_version,
         )
-        if self.feature_file is not None:
-            _write_feature_file(
-                self.feature_file, result, spin_polarized=spin_polarized
-            )
+
+    def kernel(self, dm=None):
+        with _new_feature_file(self.feature_file) as archive:
+            density_mf, density_dm = self._resolve_density_source(dm=dm)
+            result = self._evaluate(density_mf, density_dm)
+            if archive is not None:
+                _write_feature_file(archive, result, spin_polarized=self.spin_polarized)
         self.results = result
         self.e_tot = result.e_tot
         self.e_ifxc = result.e_ifxc
@@ -364,10 +387,6 @@ class _IFPostBase(lib.StreamObject):
         self.features = result.features
         self.density_mf = density_mf
         return result
-
-    def kernel(self, dm=None):
-        density_mf, density_dm = self._resolve_density_source(dm=dm)
-        return self._evaluate(density_mf, density_dm)
 
 
 class IFPostRKS(_IFPostBase):
