@@ -29,8 +29,8 @@ def test_ml25_nonsymmetric_response_has_only_exchange_antisymmetric_part(
     exchange_response = mf.gen_response(hermi=2, **options)
 
     # A real antisymmetric density has zero local density, gradient and tau.
-    # Only exact exchange responds to it. This covers the complete nonlinear
-    # feature chain, including PySCF's restricted singlet/triplet adapters.
+    # Only exact orbital exchange responds to it. This covers the complete
+    # nonlinear feature chain, including PySCF's restricted singlet/triplet adapters.
     np.testing.assert_allclose(
         response(trial), response(symmetric) + exchange_response(antisymmetric),
         atol=2e-11, rtol=2e-11,

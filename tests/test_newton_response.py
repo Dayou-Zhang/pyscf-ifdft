@@ -31,9 +31,10 @@ def _rotated_density(mf, angle=.15):
 
 
 @pytest.mark.parametrize('method', [ifdft.RIF, ifdft.UIF])
+@pytest.mark.parametrize('functional', ['ML26', 'MLX26', 'MoE26'])
 @pytest.mark.parametrize('decoration', ['plain', 'density_fit', 'x2c'])
-def test_response_survives_newton_base_potential(method, decoration):
-    base = _reference(method, decoration)
+def test_response_survives_newton_base_potential(method, functional, decoration):
+    base = _reference(method, decoration, functional)
     mf = base.newton()
     assert mf._numint is base._numint
     response = mf.gen_response(mf.mo_coeff, mf.mo_occ, hermi=1)
@@ -54,7 +55,7 @@ def test_response_survives_newton_base_potential(method, decoration):
 
 
 @pytest.mark.parametrize('method', [ifdft.RIF, ifdft.UIF])
-@pytest.mark.parametrize("functional", ["ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML26", "MLX26", "MoE26"])
 def test_newton_kernel_from_perturbed_orbitals(method, functional):
     mf = _reference(method, functional=functional).newton()
     dm = _rotated_density(mf)
@@ -97,7 +98,7 @@ def test_response_still_rejects_reference_changes(change):
 
 
 @pytest.mark.parametrize("method", [ifdft.RIF, ifdft.UIF])
-@pytest.mark.parametrize("functional", ["ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML26", "MLX26", "MoE26"])
 @pytest.mark.parametrize("grid_name", ["grids", "nlcgrids"])
 def test_replacing_grid_invalidates_only_its_methods_responses(method, functional, grid_name):
     mf = _reference(method, functional=functional)
@@ -123,8 +124,9 @@ def test_replacing_grid_invalidates_only_its_methods_responses(method, functiona
 
 
 @pytest.mark.parametrize('change', ['auxbasis', 'only_dfj', 'df_object'])
-def test_response_still_rejects_density_fitting_changes(change):
-    mf = _reference(ifdft.UIF, 'density_fit').newton()
+@pytest.mark.parametrize('functional', ['ML26', 'MLX26', 'MoE26'])
+def test_response_still_rejects_density_fitting_changes(change, functional):
+    mf = _reference(ifdft.UIF, 'density_fit', functional).newton()
     response = mf.gen_response(mf.mo_coeff, mf.mo_occ, hermi=1)
     trial = _rotated_density(mf, .02) - mf.make_rdm1()
     response(trial)

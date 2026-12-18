@@ -116,9 +116,9 @@ try:
     _lib.IFDFT_ifxc_api_version.restype = ct.c_int
     if _lib.IFDFT_ifxc_api_version() != 7:
         raise ImportError("pyscf.ifdft requires libifxc 3.x, API version 7; rebuild the extension")
-    if not (3, 0, 0) <= _version() < (4, 0, 0):
+    if not (3, 2, 0) <= _version() < (4, 0, 0):
         raise ImportError(
-            "pyscf.ifdft requires libifxc >=3.0.0, <4.0 with API version 7; "
+            "pyscf.ifdft requires libifxc >=3.2.0, <4.0 with API version 7; "
             "update libifxc and rebuild the extension"
         )
 except AttributeError as error:

@@ -10,8 +10,8 @@
 #if IFXC_API_VERSION != 7
 #error "pyscf.ifdft requires libifxc API 7 (3.x)"
 #endif
-#if IFXC_VERSION_MAJOR != 3
-#error "pyscf.ifdft requires libifxc >=3.0.0, <4.0"
+#if IFXC_VERSION_MAJOR != 3 || IFXC_VERSION_MINOR < 2
+#error "pyscf.ifdft requires libifxc >=3.2.0, <4.0"
 #endif
 
 typedef struct {

@@ -162,7 +162,7 @@ def _backend_feature_labels(backend) -> tuple[str, ...]:
 
 def build_feature_map(spec: IFModelSpec, backend) -> tuple[np.ndarray, np.ndarray | None]:
     labels = _backend_feature_labels(backend)
-    if spec.feature_keys is None:
+    if spec.feature_keys is None or spec.feature_keys == labels:
         return np.arange(len(labels), dtype=np.int64), None
 
     by_key = {key: idx for idx, key in enumerate(labels)}

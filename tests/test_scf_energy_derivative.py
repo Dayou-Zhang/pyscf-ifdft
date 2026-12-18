@@ -7,7 +7,7 @@ from scipy.linalg import eigh
 from pyscf import gto, ifdft
 
 
-@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26", "MoE26"])
 @pytest.mark.parametrize(
     "method,post_method,charge,spin",
     [

@@ -121,10 +121,10 @@ def gen_composite_response(
 
     Composite functionals include density-dependent features beyond PySCF's
     semilocal ``rho/vxc/fxc`` representation. The evaluator caches the
-    reference state and applies the semilocal, nonlocal, exact-exchange,
+    reference state and applies the semilocal, nonlocal, exact orbital exchange,
     and mixer-Hessian contributions to each trial density.
 
-    For ML26 and MLX26, call ``gen_response()`` again after replacing
+    For ML26, MLX26, and MoE26, call ``gen_response()`` again after replacing
     ``mf.grids`` or ``mf.nlcgrids``. Applying a response generated with the
     previous grids raises ``RuntimeError``.
     """

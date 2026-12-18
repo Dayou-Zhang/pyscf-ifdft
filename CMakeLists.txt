@@ -14,7 +14,7 @@ endif()
 set(BUILD_TESTING OFF CACHE BOOL "Disable libifxc tests when vendored" FORCE)
 set(IFDFT_LIBIFXC_GIT_REPOSITORY "https://github.com/Dayou-Zhang/libifxc.git"
   CACHE STRING "Git URL for the libifxc dependency")
-set(IFDFT_LIBIFXC_GIT_TAG "6ca1e26bc6c10255e80ef4dbf1b5f1ddb88fa784"
+set(IFDFT_LIBIFXC_GIT_TAG "b34e12cbb7e0e45a64c7ebc2a73de4af83f88032"
   CACHE STRING "Pinned libifxc revision")
 
 if(DEFINED ENV{IFDFT_LIBIFXC_SOURCE_DIR})
@@ -27,7 +27,7 @@ if(DEFINED ENV{IFDFT_LIBIFXC_SOURCE_DIR})
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pyscf/lib/deps/libifxc/CMakeLists.txt")
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/pyscf/lib/deps/libifxc" libifxc-build EXCLUDE_FROM_ALL)
 else()
-  find_package(IFXC 3.0 CONFIG QUIET)
+  find_package(IFXC 3.2 CONFIG QUIET)
   if(NOT TARGET IFXC::ifxc AND NOT TARGET ifxc)
     include(FetchContent)
     FetchContent_Declare(libifxc

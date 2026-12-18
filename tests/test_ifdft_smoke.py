@@ -46,7 +46,7 @@ def test_if_postscf_writes_integrated_features_h5(
         )
         assert fh5["nelec"].shape == ()
         assert np.issubdtype(fh5["nelec"].dtype, np.integer)
-        assert fh5["nelec"][()] == int(np.rint(result.nelec))
+        assert fh5["nelec"][()] == mol.nelectron
         assert np.isscalar(result.nelec)
         assert bool(features.attrs["spin_polarized"]) is post.spin_polarized
         assert "density_xc" not in features.attrs
@@ -175,7 +175,7 @@ def test_if_postscf_smoke():
         (ifdft.UIF, ifdft.IFPostUKS, "Li 0 0 0", 1),
     ),
 )
-@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26", "MoE26"])
 def test_if_postscf_matches_if_scf_for_fixed_density(
     mf_cls, post_cls, atom, spin, functional, monkeypatch
 ):

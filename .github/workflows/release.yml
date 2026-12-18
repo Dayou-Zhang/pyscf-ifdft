@@ -24,6 +24,7 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 3 }}
           if-no-files-found: error
 
   wheel:
@@ -45,6 +46,7 @@ jobs:
         with:
           name: wheel-${{ matrix.python }}
           path: wheelhouse/*.whl
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 3 }}
           if-no-files-found: error
 
   testpypi:

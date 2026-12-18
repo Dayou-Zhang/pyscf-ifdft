@@ -8,7 +8,7 @@ from pyscf import gto, ifdft
 from pyscf.scf import stability
 
 
-@pytest.fixture(params=["ML25", "ML26", "MLX26"])
+@pytest.fixture(params=["ML25", "ML26", "MLX26", "MoE26"])
 def closed_shell(request):
     mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="sto-3g", verbose=0)
     mf = ifdft.RIF(mol, xc=request.param)

@@ -46,7 +46,7 @@ def test_single_beta_orbital_exchange_partials(key, feature, rho, sigma, tau, ex
 
 
 def test_metadata_and_handle_lifetime():
-    assert (3, 0, 0) <= _libifxc._version() < (4, 0, 0)
+    assert (3, 2, 0) <= _libifxc._version() < (4, 0, 0)
     assert _libifxc._lib.IFDFT_ifxc_api_version() == 7
     assert _libifxc._feature_set_keys() == ("ml25", "ml26")
     with IFXCFeatureSet("ml26") as b:
@@ -346,8 +346,10 @@ def test_full_output_validation_rejects_old_and_irregular_layouts():
 
 @pytest.mark.parametrize('api,version,message', [
     (6, (2, 1, 0), 'API version 7'),
-    (7, (2, 1, 0), r'libifxc >=3\.0\.0'),
-    (7, (4, 0, 0), r'libifxc >=3\.0\.0'),
+    (7, (2, 1, 0), r'libifxc >=3\.2\.0'),
+    (7, (3, 0, 0), r'libifxc >=3\.2\.0'),
+    (7, (3, 1, 0), r'libifxc >=3\.2\.0'),
+    (7, (4, 0, 0), r'libifxc >=3\.2\.0'),
 ])
 def test_binding_rejects_incompatible_backend_before_evaluation(monkeypatch, api, version, message):
     import importlib.util

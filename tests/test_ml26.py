@@ -3,7 +3,7 @@ from dataclasses import replace
 import h5py
 import numpy as np
 import pytest
-from pyscf import dft, gto, ifdft
+from pyscf import dft, gto, ifdft, scf
 
 from pyscf.ifdft.features import build_context
 from pyscf.ifdft.functionals import ml26 as ml26_mod
@@ -386,7 +386,7 @@ def test_ml26_isolated_r35_response_matches_potential_difference(
         ),
     ),
 )
-@pytest.mark.parametrize("functional", ["ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML26", "MLX26", "MoE26"])
 def test_ml26_scf_converges_and_fixed_density_reevaluation_matches(
     functional, mf_cls, post_cls, mol
 ):
@@ -910,25 +910,41 @@ def test_ml26_response_matches_complete_potential_difference(
 
 
 @pytest.mark.parametrize("post_cls", [ifdft.IFPostRKS, ifdft.IFPostUKS])
-def test_ml26_hdf5_records_feature_metadata(tmp_path, post_cls):
-    mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=0)
-    source = dft.RKS(mol)
-    feature_file = tmp_path / "ml26.h5"
-    result = post_cls(
-        source,
-        xc="ML26",
-        dm=source.get_init_guess(),
-        grids=_small_grids(mol),
-        feature_file=feature_file,
-    ).kernel()
+@pytest.mark.parametrize("functional", ["ML26", "MLX26", "MoE26"])
+def test_ml26_hdf5_feature_metadata_and_energy_replay(tmp_path, post_cls, functional):
+    mol = gto.M(atom="F 0 0 0; F 0 0 1.4", basis="sto-3g", verbose=0)
+    source = scf.RHF(mol).run()
+    assert source.converged
+    # On this coarse grid the integrated density rounds to the wrong electron count.
+    grids = dft.Grids(mol)
+    grids.atom_grid = (5, 14)
+    feature_file = tmp_path / "features.h5"
+    post = post_cls(
+        source, xc=functional, grids=grids, nlcgrids=grids, feature_file=feature_file
+    )
+    result = post.kernel()
+    ao = dft.numint.eval_ao(mol, grids.coords)
+    rho = dft.numint.eval_rho(mol, ao, source.make_rdm1())
+    np.testing.assert_allclose(result.nelec, rho @ grids.weights, rtol=0, atol=1e-12)
+    assert round(result.nelec) != mol.nelectron
 
     with h5py.File(feature_file, "r") as fh5:
-        features = fh5["ml26_features"]
+        features = fh5[f"{functional.lower()}_features"]
         assert result.feature_version == "ml26-r35"
         assert features.attrs["feature_version"] == result.feature_version
         np.testing.assert_allclose(features[()], result.features, rtol=0, atol=0)
-        assert features.shape == (79,)
-        assert features.attrs["feature_labels"].astype(str)[-1] == "e_hf_exchange"
+        labels = ifdft.get_functional("ML25").feature_labels + ML26_EXTRA_LABELS
+        if functional == "MLX26":
+            labels = labels[:-1]
+        assert features.shape == (len(labels),)
+        np.testing.assert_array_equal(features.attrs["feature_labels"].astype(str), labels)
+        context = IFContext(
+            mol=mol, spin_polarized=bool(features.attrs["spin_polarized"]), nelec=fh5["nelec"][()]
+        )
+        assert context.nelec == mol.nelectron
+        assert context.spin_polarized is post.spin_polarized
+        energy = post.if_model.eval_energy(features[()], context=context)
+        np.testing.assert_allclose(energy, result.e_ifxc, rtol=0, atol=1e-12)
 
 
 def test_ml26_rejects_cartesian_and_multiply_contracted_bases():

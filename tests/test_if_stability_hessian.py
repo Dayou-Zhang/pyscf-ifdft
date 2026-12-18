@@ -8,8 +8,9 @@ from pyscf import gto, ifdft
 from pyscf.soscf import newton_ah
 
 
-def _check_fock_from_total_energies(mf, post, spin_blocks, step):
-    dm = np.asarray(mf.make_rdm1())
+def _check_fock_from_total_energies(mf, post, spin_blocks, step, *, dm=None):
+    if dm is None:
+        dm = np.asarray(mf.make_rdm1())
     fock = mf.get_fock(dm=dm)
     for spin in spin_blocks:
         expected = fock if spin is None else fock[spin]
@@ -75,7 +76,7 @@ def _check_beta_rotation(mf, post, direction, angle, steps):
         )
 
 
-@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26", "MoE26"])
 @pytest.mark.parametrize(
     "method,charge,spin,nrotations",
     [(ifdft.RIF, 0, 0, 8), (ifdft.UIF, 1, 1, 13)],
@@ -122,9 +123,10 @@ def test_internal_stability_hessian_matches_orbital_gradient_difference(
         return _orbital_gradient(mf, rotated, occupations)
 
     # Check every rotation, including independent alpha and beta perturbations
-    # and their cross-spin responses. These small steps resolve the sharp
-    # curvature in the ML26 beta-spin channel on the default grids.
-    for step in (1e-6, 5e-7):
+    # and their cross-spin responses. On the default grids, the LiH+ beta
+    # channel has especially sharp curvature for MoE26.
+    steps = (1e-7, 5e-8) if spin and functional == "MoE26" else (1e-6, 5e-7)
+    for step in steps:
         finite_difference = np.column_stack([
             (orbital_gradient(step * direction)
              - orbital_gradient(-step * direction)) / (2 * step)
@@ -142,7 +144,14 @@ def test_internal_stability_hessian_matches_orbital_gradient_difference(
     post_method = ifdft.IFPostUKS if spin else ifdft.IFPostRKS
     post = post_method(mol, xc=functional, grids=mf.grids, nlcgrids=mf.nlcgrids)
     if not spin:
-        _check_fock_from_total_energies(mf, post, (None,), step=1e-5)
+        dm = None
+        if functional == "MoE26":
+            # AO-entry changes can make a rank-deficient density indefinite.
+            # Use fractional occupations for this check only. The orbital
+            # Hessian above uses the unmodified converged density.
+            occ = .8 * occupations + .2 * occupations.mean()
+            dm = np.asarray(mf.make_rdm1(coefficients, occ))
+        _check_fock_from_total_energies(mf, post, (None,), step=1e-5, dm=dm)
         return
 
     _check_fock_from_total_energies(mf, post, (0,), step=2e-6)
@@ -150,11 +159,12 @@ def test_internal_stability_hessian_matches_orbital_gradient_difference(
     # floor at the iso-orbital limit. Rotations preserve the single-orbital density.
     assert np.count_nonzero(occupations[1]) == 1
     n_beta_rotations = np.count_nonzero(occupations[1] == 0)
+    beta_step = 2e-6 if functional == "MoE26" else 1e-5
     for direction in basis[-n_beta_rotations:]:
-        _check_beta_rotation(mf, post, direction, angle=0.0, steps=(1e-5,))
+        _check_beta_rotation(mf, post, direction, angle=0.0, steps=(beta_step,))
 
 
-@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26"])
+@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26", "MoE26"])
 def test_open_shell_fock_matches_total_energy_differences(functional):
     # Four occupied beta orbitals give a reference suitable for independent
     # AO entry perturbations in both spin blocks.

@@ -5,9 +5,9 @@ import pytest
 from pyscf import gto, ifdft, lib
 
 
-def small_method(method, monkeypatch, *, only_dfj=None):
+def small_method(method, monkeypatch, *, functional="ML26", only_dfj=None):
     mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="sto-3g", verbose=0)
-    mf = method(mol, xc="ML26")
+    mf = method(mol, xc=functional)
     if only_dfj is not None:
         mf = mf.density_fit(auxbasis="weigend", only_dfj=only_dfj)
     # Exercise the actual direct integral builder on a small numerical case.
@@ -33,9 +33,12 @@ def assert_same_potential(actual, expected):
 
 
 @pytest.mark.parametrize("method", [ifdft.RIF, ifdft.UIF])
+@pytest.mark.parametrize("functional", ["ML26", "MLX26", "MoE26"])
 @pytest.mark.parametrize("only_dfj", [None, True])
-def test_incremental_jk_uses_density_difference_and_raw_exchange(method, only_dfj, monkeypatch):
-    mf, calls = small_method(method, monkeypatch, only_dfj=only_dfj)
+def test_incremental_jk_uses_density_difference_and_raw_exchange(
+    method, functional, only_dfj, monkeypatch
+):
+    mf, calls = small_method(method, monkeypatch, functional=functional, only_dfj=only_dfj)
     dm0 = mf.get_init_guess()
     previous = mf.get_veff(dm=dm0)
     assert mf._eri is None
@@ -121,10 +124,11 @@ def test_df_jk_keeps_full_density_orbital_shortcut(method, monkeypatch):
 
 
 @pytest.mark.parametrize("method", [ifdft.RIF, ifdft.UIF])
-def test_direct_scf_incremental_and_full_builds_converge_equally(method, monkeypatch):
+@pytest.mark.parametrize("functional", ["ML26", "MLX26", "MoE26"])
+def test_direct_scf_incremental_and_full_builds_converge_equally(method, functional, monkeypatch):
     energies = []
     for incremental in (False, True):
-        mf, calls = small_method(method, monkeypatch)
+        mf, calls = small_method(method, monkeypatch, functional=functional)
         mf.direct_scf = incremental
         mf.conv_tol = 1e-11
         energies.append(mf.kernel())

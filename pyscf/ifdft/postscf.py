@@ -195,7 +195,8 @@ def _write_feature_file(fh5, result, *, spin_polarized: bool):
     if result.density_xc is not None:
         features.attrs["density_xc"] = result.density_xc
     fh5.create_dataset("e_classical", data=np.float64(result.e_classical))
-    fh5.create_dataset("nelec", data=np.int64(np.rint(result.nelec)))
+    # Replay needs the molecular electron count even when the grid integral is inexact.
+    fh5.create_dataset("nelec", data=np.int64(result.density_mf.mol.nelectron))
 
 
 class _IFPostBase(lib.StreamObject):

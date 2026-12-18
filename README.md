@@ -3,7 +3,7 @@
 `pyscf-ifdft` is a [PySCF](https://pyscf.org) extension for integral-feature
 density functional theory, a generalization of Kohn–Sham theory. It supports
 self-consistent calculations and evaluation on fixed PySCF densities with
-ML25, ML26, and MLX26.
+ML25, ML26, MLX26, and MoE26.
 
 ## Installation
 
@@ -12,7 +12,8 @@ python -m pip install pyscf-ifdft
 ```
 
 Binary wheels include the compiled backend. Source builds require CMake 3.22+,
-LP64 OpenBLAS or Intel MKL development files, and libifxc 3.x with API 7.
+LP64 OpenBLAS or Intel MKL development files, and libifxc 3.x (3.2.0 or later)
+with API 7.
 To use an existing libifxc source checkout, set `IFDFT_LIBIFXC_SOURCE_DIR`
 to its path before installing.
 
@@ -78,6 +79,10 @@ calculations, stability analysis, and X2C calculations.
 4. **Self-consistent IF-DFT:** Zhang, D.; Shu, Y.; Truhlar, D. G.
    Self-Consistent Integral-Features Density Functional Theory.
    Manuscript under review.
+5. **MoE26:** Shu, Y.; Zhang, D.; Truhlar, D. G.
+   A New Level of Accuracy in Density Functional Theory with a Mixture of
+   Neural-Network Experts.
+   Manuscript under review.
 
 ## License
 
@@ -87,6 +92,6 @@ and [`LICENSES/MPL-2.0.txt`](LICENSES/MPL-2.0.txt).
 
 ## Recommended citation
 
-D. Zhang, Y. Shu, and D. G. Truhlar, *pyscf-ifdft*, version 0.6.0,
+D. Zhang, Y. Shu, and D. G. Truhlar, *pyscf-ifdft*, version 0.7.0,
 University of Minnesota, Minneapolis, 2026.
 [https://github.com/Dayou-Zhang/pyscf-ifdft](https://github.com/Dayou-Zhang/pyscf-ifdft).

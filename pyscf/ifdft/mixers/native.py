@@ -33,6 +33,10 @@ class NativeModel(IFMixerBase):
         return type(self)(self.model_id, self.parameter_file, backend=semilocal._backend)
 
     @property
+    def feature_keys(self):
+        return self.info['feature_names']
+
+    @property
     def nfeatures(self):
         return self.info['nfeatures']
 

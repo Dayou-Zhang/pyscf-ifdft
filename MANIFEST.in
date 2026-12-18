@@ -5,7 +5,6 @@ include README.md
 include CMakeLists.txt
 recursive-include cmake *.cmake
 include tools/repair_wheel.py tools/prepare_manylinux.sh
-include pyscf/ifdft/data/mlx26_param.npz
 include pyscf/lib/CMakeLists.txt
 include pyscf/lib/ifdft/CMakeLists.txt
 recursive-include pyscf/lib/ifdft *.c *.h

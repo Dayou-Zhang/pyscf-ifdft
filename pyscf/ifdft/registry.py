@@ -5,8 +5,6 @@ from .backends.libifxc import canonical_feature_set_key
 from .ifxc import IFXCEvaluator
 from .functionals.ml26 import ML26FeatureEvaluator
 from .mixers.native import NativeModel
-from .mixers.mlx26 import MLX26Mixer
-from .functionals.mlx26 import MLX26_FEATURE_KEYS
 from .models import IFModel, IFModelSpec, build_feature_map
 
 _SPECS: dict[str, IFModelSpec] = {}
@@ -104,43 +102,20 @@ def get_functional(name: str) -> IFModel:
     return model
 
 
-_ml25_mixer = NativeModel(1)
-register_functional(
-    IFModelSpec(
-        name="ML25",
-        feature_set="ml25",
-        mixer=_ml25_mixer,
-        hf_coeff=_ml25_mixer.hf_coeff,
-        xctype="MGGA",
-    ),
-    aliases=("MGGA_XC_ML25",),
-)
-
-register_functional(
-    IFModelSpec(
-        name="ML26",
-        feature_set="ml26",
-        feature_version=ML26FeatureEvaluator.feature_version,
-        mixer=NativeModel(2),
-        hf_coeff=0.0,
-        xctype="MGGA",
-        supports_scf=True,
-        supports_gradients=False,
-        supports_response=True,
-    ),
-    aliases=("MGGA_XC_ML26",),
-)
+def _register_native(model_id: int):
+    mixer = NativeModel(model_id)
+    info = mixer.info
+    register_functional(
+        IFModelSpec(
+            name=info["name"],
+            feature_set=info["feature_set"],
+            feature_version=info["feature_version"],
+            mixer=mixer,
+            hf_coeff=mixer.hf_coeff,
+        ),
+        aliases=(f"MGGA_XC_{info['name'].upper()}",),
+    )
 
 
-_mlx26_mixer = MLX26Mixer.from_npz()
-register_functional(
-    IFModelSpec(
-        name="MLX26",
-        feature_set="ml26",
-        feature_version=ML26FeatureEvaluator.feature_version,
-        feature_keys=MLX26_FEATURE_KEYS,
-        mixer=_mlx26_mixer,
-        hf_coeff=_mlx26_mixer.hf_coeff,
-    ),
-    aliases=("MGGA_XC_MLX26",),
-)
+for _model_id in (1, 2, 4, 5):  # ML25, ML26, MoE26, MLX26
+    _register_native(_model_id)

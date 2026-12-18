@@ -7,7 +7,7 @@ from pyscf import dft, gto, ifdft
 
 
 def test_public_api_surface():
-    assert {"ML25", "ML26", "MLX26"} <= set(ifdft.available_functionals())
+    assert {"ML25", "ML26", "MLX26", "MoE26"} <= set(ifdft.available_functionals())
     assert hasattr(ifdft, "RIF")
     assert hasattr(ifdft, "UIF")
     assert hasattr(ifdft, "IFPostRKS")

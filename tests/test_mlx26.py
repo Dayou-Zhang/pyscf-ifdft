@@ -1,6 +1,3 @@
-from importlib import resources
-import shutil
-
 import numpy as np
 import pytest
 from pyscf import dft, gto, ifdft
@@ -8,39 +5,15 @@ from pyscf import dft, gto, ifdft
 from pyscf.ifdft import postscf
 from pyscf.ifdft.grids import IFGridManager
 from pyscf.ifdft.mixers.base import MixerResult
-from pyscf.ifdft.mixers.mlx26 import MLX26Mixer
+from pyscf.ifdft._libifxc import IFDFTBackendError
+from pyscf.ifdft.mixers import NativeModel
 from pyscf.ifdft.models import IFContext, IFModel, build_feature_map
 from pyscf.ifdft.numint import IntegralFeatureNumInt
 from pyscf.ifdft.registry import available_functionals, get_functional
 
 
-# Independently transcribed from the pinned libifxc labels and ML26 descriptor
-# definitions; do not derive the expected order from the MLX26 configuration.
-EXPECTED_LABELS = (
-    ("lak_x", "lak_c")
-    + tuple(f"lyp_t{i}" for i in range(1, 7))
-    + tuple(
-        f"mn15_cc{i}{j}{k}"
-        for i, count in enumerate((6, 5, 4, 3))
-        for j, width in enumerate(range(count, 2, -1))
-        for k in range(width)
-    )
-    + tuple(f"mn15_a{i}" for i in range(9))
-    + tuple(f"mn15_b{i}" for i in range(9))
-    + tuple(
-        f"r35_2_beta{tag}_{term}"
-        for tag in ("0p1", "0p2", "1p0", "3p0")
-        for term in ("local_hybrid", "b05")
-    )
-    + ("cs1_same_spin_1", "cs1_same_spin_2", "cs1_opposite_spin", "vv10")
-)
-PARAM_SHAPES = {
-    "input_weight": (5000, 78),
-    "input_bias": (5000,),
-    "output_weight": (1, 5000),
-    "output_bias": (1,),
-    "hf_coeff": (1,),
-}
+ML26_LABELS = get_functional("ML26").feature_labels
+EXPECTED_LABELS = ML26_LABELS[:-1]
 GOLDEN_CASES = (
     (10, -4.5, -5.573230476537696, -10.073230476537695),
     (17, -8.25, -30.711617761115157, -38.96161776111516),
@@ -58,18 +31,16 @@ def _normalized_case(nelec):
     return -0.2 / np.sqrt(j) + 0.02 * np.cos(0.5 * j)
 
 
-@pytest.fixture(scope="module")
-def params():
-    resource = resources.files("pyscf.ifdft").joinpath("data/mlx26_param.npz")
-    with resources.as_file(resource) as path, np.load(path, allow_pickle=False) as data:
-        return {name: data[name] for name in data.files}
-
-
-def test_mlx26_registration_and_parameter_archive(params, tmp_path):
+def test_mlx26_registration():
     model = get_functional("MLX26")
     assert "MLX26" in available_functionals()
     assert get_functional("mgga_xc_mlx26") is model
     assert get_functional(" mlx26 ") is model
+    assert isinstance(model.mixer, NativeModel)
+    assert model.mixer.model_id == 5
+    assert model.mixer.info["feature_names"] == EXPECTED_LABELS
+    assert ML26_LABELS[-1] == "e_hf_exchange"
+    assert model.feature_version == "ml26-r35"
     assert model.nfeatures == model.mixer.nfeatures == 78
     assert model.feature_labels == EXPECTED_LABELS
     assert model.spec.feature_keys == EXPECTED_LABELS
@@ -79,81 +50,53 @@ def test_mlx26_registration_and_parameter_archive(params, tmp_path):
     )
     assert model.supports_scf and model.supports_response
     assert not model.supports_gradients
-    assert set(params) == set(PARAM_SHAPES)
-    for key, shape in PARAM_SHAPES.items():
-        assert params[key].shape == shape
-        assert params[key].dtype == np.dtype("float64")
-        assert np.isfinite(params[key]).all()
-    np.testing.assert_allclose(params["hf_coeff"], [1.0], rtol=2e-14, atol=2e-14)
 
-    resource = resources.files("pyscf.ifdft").joinpath("data/mlx26_param.npz")
-    assert resource.is_file()
-    custom_path = tmp_path / "custom.npz"
-    with resources.as_file(resource) as path:
-        shutil.copyfile(path, custom_path)
-    custom = MLX26Mixer.from_npz(custom_path)
-    default = MLX26Mixer.from_npz()
-    features = 10 * _normalized_case(10)
-    np.testing.assert_allclose(
-        custom.energy(features, _context(10)),
-        default.energy(features, _context(10)),
-        rtol=2e-14, atol=2e-14,
+
+def test_mlx26_custom_parameters(tmp_path):
+    # One active hidden unit gives E = N * (1.25 + 2 * GELU(3 * F[0] / N)).
+    path = tmp_path / "mlx26.params"
+    path.write_text(
+        "IFXC_MODEL_V1 5 78 5000\n1 1.25\n"
+        + "0 " * 5000
+        + "2 " + "0 " * 4999
+        + "3 " + "0 " * (5000 * 78 - 1)
     )
+    model = NativeModel(5, path)
+    nelec = 10
+    result = model.evaluate(np.zeros(78), order=2, need_energy=True, context=[nelec])
+    gradient = np.zeros(78)
+    hessian = np.zeros((78, 78))
+    gradient[0] = 3.0
+    hessian[0, 0] = 18 * np.sqrt(2 / np.pi) / nelec
+    np.testing.assert_allclose(result.energy, 1.25 * nelec, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(result.gradient, gradient, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(result.hessian, hessian, rtol=0, atol=1e-12)
 
 
-@pytest.mark.parametrize("key", PARAM_SHAPES)
-@pytest.mark.parametrize("defect", ("shape", "nonfinite", "precision"))
-def test_mlx26_rejects_invalid_parameters(params, key, defect):
-    invalid = dict(params)
-    value = params[key].copy()
-    if defect == "shape":
-        value = value[..., :-1]
-    elif defect == "nonfinite":
-        value.flat[0] = np.nan
-    else:
-        value = value.astype(np.float32)
-    invalid[key] = value
-    with pytest.raises((ValueError, TypeError)):
-        MLX26Mixer(invalid)
-
-
-@pytest.mark.parametrize("coefficient", (0.0, -1.0, 100.0, 1.0 + 1e-14))
-def test_mlx26_rejects_nonunit_exchange(params, coefficient):
-    with pytest.raises(ValueError):
-        MLX26Mixer(dict(params, hf_coeff=np.array([coefficient])))
-
-
-@pytest.mark.parametrize("defect", ("missing", "extra", "pickle"))
-def test_mlx26_validates_custom_archive(params, tmp_path, defect):
-    invalid = dict(params)
-    if defect == "missing":
-        invalid.pop("hf_coeff")
-    elif defect == "extra":
-        invalid["unknown"] = np.array([1.0])
-    else:
-        invalid["input_bias"] = invalid["input_bias"].astype(object)
-    path = tmp_path / "invalid.npz"
-    np.savez(path, **invalid)
-    with pytest.raises((ValueError, TypeError, KeyError)):
-        MLX26Mixer.from_npz(path)
+@pytest.mark.parametrize("coefficient", (0.0, -1.0, 1.0 + 1e-14))
+def test_mlx26_rejects_nonunit_exchange(tmp_path, coefficient):
+    path = tmp_path / "invalid.params"
+    path.write_text(f"IFXC_MODEL_V1 5 78 5000\n{coefficient}\n" + "0 " * 400001)
+    with pytest.raises(IFDFTBackendError, match="invalid model parameter file"):
+        NativeModel(5, path)
 
 
 @pytest.mark.parametrize("nelec", (0, -1, np.nan, np.inf, (0, 0), (np.nan, 1)))
 def test_mlx26_rejects_invalid_electron_count(nelec):
-    with pytest.raises(ValueError):
-        MLX26Mixer.from_npz().energy(np.zeros(78), _context(nelec))
+    with pytest.raises(IFDFTBackendError, match="invalid argument"):
+        get_functional("MLX26").mixer.energy(np.zeros(78), _context(nelec))
 
 
 @pytest.mark.parametrize("shape", ((77,), (79,), (2, 78)))
 def test_mlx26_rejects_invalid_feature_count(shape):
     with pytest.raises(ValueError):
-        MLX26Mixer.from_npz().energy(np.zeros(shape), _context(10))
+        get_functional("MLX26").mixer.energy(np.zeros(shape), _context(10))
 
 
 @pytest.mark.parametrize("order", (0, 1, 2))
 @pytest.mark.parametrize("need_energy", (False, True))
 def test_mlx26_evaluation_contract(order, need_energy):
-    mixer = MLX26Mixer.from_npz()
+    mixer = get_functional("MLX26").mixer
     features = 10 * _normalized_case(10)
     out = MixerResult(123.0, np.ones(1), np.ones((1, 1)))
     result = mixer.evaluate(
@@ -178,14 +121,14 @@ def test_mlx26_evaluation_contract(order, need_energy):
 
 @pytest.mark.parametrize("nelec,hfx,expected_if,expected_total", GOLDEN_CASES)
 def test_mlx26_checkpoint_golden_energies(nelec, hfx, expected_if, expected_total):
-    energy = MLX26Mixer.from_npz().energy(nelec * _normalized_case(nelec), _context(nelec))
+    energy = get_functional("MLX26").mixer.energy(nelec * _normalized_case(nelec), _context(nelec))
     np.testing.assert_allclose(energy, expected_if, rtol=0, atol=1e-9)
     np.testing.assert_allclose(energy + hfx, expected_total, rtol=0, atol=1e-9)
 
 
 @pytest.mark.parametrize("nelec", (2, 17))
 def test_mlx26_feature_derivatives_and_electron_scaling(nelec):
-    mixer = MLX26Mixer.from_npz()
+    mixer = get_functional("MLX26").mixer
     z = _normalized_case(10)
     features = nelec * z
     context = _context(nelec)
@@ -332,7 +275,8 @@ def test_mlx26_converged_mn15_postscf_components(post_cls, density_cls, atom, sp
         coulomb = 0.5 * np.einsum("ij,ji", dm, vj)
         exchange = -0.25 * np.einsum("ij,ji", dm, vk)
     classical = mol.energy_nuc() + np.einsum("ij,ji", total_dm, source.get_hcore()) + coulomb
-    neural = MLX26Mixer.from_npz().energy(result.features, _context(mol.nelectron))
+    # Fixed-density baselines from the original MLX26 evaluator.
+    neural = 0.002791566128563794 if spin else -0.03024448588511852
     np.testing.assert_allclose(
         [result.e_classical, result.e_ifxc, result.e_hf_exchange, result.e_tot],
         [classical, neural, exchange, classical + neural + exchange],

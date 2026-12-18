@@ -56,7 +56,7 @@ def _pointwise_rho():
     return rho
 
 
-@pytest.mark.parametrize("name", ["ML26", "MLX26"])
+@pytest.mark.parametrize("name", ["ML26", "MLX26", "MoE26"])
 def test_functional_metadata(name):
     model = ifdft.get_functional(name)
     assert ifdft.get_functional(f"mgga_xc_{name.lower()}") is model
@@ -200,7 +200,7 @@ def test_corrected_h2_spin_and_native_consistency():
     np.testing.assert_allclose(restricted, unrestricted, atol=3e-12, rtol=0)
 
 
-@pytest.mark.parametrize("name", ["ML26", "MLX26"])
+@pytest.mark.parametrize("name", ["ML26", "MLX26", "MoE26"])
 @pytest.mark.parametrize("unrestricted", [False, True], ids=["RIF", "UIF"])
 def test_scf_exports_and_projected_response(name, unrestricted, tmp_path):
     mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="sto-3g",

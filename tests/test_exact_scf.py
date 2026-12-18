@@ -11,7 +11,7 @@ def small_method(functional, unrestricted=False):
     return mf
 
 
-@pytest.mark.parametrize("functional", ["ML25", "ML26"])
+@pytest.mark.parametrize("functional", ["ML25", "ML26", "MLX26", "MoE26"])
 @pytest.mark.parametrize("unrestricted", [False, True])
 def test_scf_uses_exact_current_density_potentials(functional, unrestricted, monkeypatch):
     mf = small_method(functional, unrestricted)
